@@ -82,13 +82,14 @@ impl MyMemory {
         text: &str,
         target: &Language,
         start: Instant,
+        is_wanted: &dyn Fn() -> bool,
     ) -> Result<String, TranslateError> {
-        match self.request_once(text, target, start) {
+        match self.request_once(text, target, start, is_wanted) {
             Err(
                 TranslateError::Timeout
                 | TranslateError::Network
                 | TranslateError::Status(500..=599),
-            ) => self.request_once(text, target, start),
+            ) => self.request_once(text, target, start, is_wanted),
             result => result,
         }
     }
@@ -98,7 +99,11 @@ impl MyMemory {
         text: &str,
         target: &Language,
         start: Instant,
+        is_wanted: &dyn Fn() -> bool,
     ) -> Result<String, TranslateError> {
+        if !is_wanted() {
+            return Err(TranslateError::Cancelled);
+        }
         let left = self.deadline.saturating_sub(start.elapsed());
         if left.is_zero() {
             return Err(TranslateError::Timeout);
@@ -136,7 +141,12 @@ impl Default for MyMemory {
 impl Translator for MyMemory {
     /// Sends the text in pieces if it is over the service's limit. The whitespace around each
     /// piece is not sent: it is copied to the result, so line breaks between pieces survive.
-    fn translate(&self, text: &str, target: &Language) -> Result<String, TranslateError> {
+    fn translate_while_wanted(
+        &self,
+        text: &str,
+        target: &Language,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<String, TranslateError> {
         if text.trim().chars().count() > MAX_TEXT_CHARS {
             return Err(TranslateError::TooLong {
                 limit: MAX_TEXT_CHARS,
@@ -154,7 +164,7 @@ impl Translator for MyMemory {
                 previous = None;
                 continue;
             }
-            let translated = match self.request(words, target, start) {
+            let translated = match self.request(words, target, start, is_wanted) {
                 Ok(translated) => {
                     any_translated = true;
                     translated

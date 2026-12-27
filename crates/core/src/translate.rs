@@ -5,12 +5,24 @@ use std::str::FromStr;
 
 /// A translation provider.
 ///
-/// `translate` blocks until the answer arrives or fails, so call it from a background thread.
+/// Both functions block until the answer arrives or fails, so call them from a background thread.
 pub trait Translator: Send + Sync {
     /// Translates `text` into `target`, detecting the source language.
     ///
     /// Text without any visible character is returned as it is, without a request.
-    fn translate(&self, text: &str, target: &Language) -> Result<String, TranslateError>;
+    fn translate(&self, text: &str, target: &Language) -> Result<String, TranslateError> {
+        self.translate_while_wanted(text, target, &|| true)
+    }
+
+    /// Like [`translate`](Self::translate), but asks `is_wanted` before each request and fails
+    /// with [`TranslateError::Cancelled`] as soon as it says no. A request that was already sent
+    /// is not interrupted.
+    fn translate_while_wanted(
+        &self,
+        text: &str,
+        target: &Language,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<String, TranslateError>;
 }
 
 /// A language code such as `es` or `zh-CN`. The default is Spanish.
@@ -92,6 +104,8 @@ pub enum TranslateError {
     UnsupportedLanguage(Language),
     /// The text has more characters than the provider sends for one translation.
     TooLong { limit: usize },
+    /// Nobody wants the translation any more.
+    Cancelled,
 }
 
 impl fmt::Display for TranslateError {
@@ -116,6 +130,7 @@ impl fmt::Display for TranslateError {
                 "The translation service sent an answer that could not be read."
             }
             Self::SameLanguage => "The text is already in the target language.",
+            Self::Cancelled => "The translation was cancelled.",
             Self::UnsupportedLanguage(language) => {
                 return write!(
                     f,

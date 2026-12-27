@@ -404,6 +404,38 @@ fn the_deadline_also_covers_the_second_try() {
 }
 
 #[test]
+fn nothing_more_is_sent_once_nobody_wants_the_translation() {
+    let text = "One sentence. ".repeat(100);
+    let server = Server::start(|_| translated("Una frase."));
+    let translator = server.translator();
+    let translate = |is_wanted: &dyn Fn() -> bool| {
+        translator.translate_while_wanted(&text, &Language::default(), is_wanted)
+    };
+
+    assert_eq!(translate(&|| false), Err(TranslateError::Cancelled));
+    assert_eq!(server.received().len(), 0);
+
+    let first_piece_only = || server.received().is_empty();
+    assert_eq!(translate(&first_piece_only), Err(TranslateError::Cancelled));
+    assert_eq!(server.received().len(), 1);
+
+    assert!(translate(&|| true).is_ok());
+    assert!(server.received().len() > 2);
+}
+
+#[test]
+fn a_failed_piece_is_not_sent_again_once_nobody_wants_it() {
+    let server = failing_once(|| http("503 Service Unavailable", ""));
+    let answer = server
+        .translator()
+        .translate_while_wanted("Hello", &Language::default(), &|| {
+            server.received().is_empty()
+        });
+    assert_eq!(answer, Err(TranslateError::Cancelled));
+    assert_eq!(server.received().len(), 1);
+}
+
+#[test]
 fn a_connection_that_is_not_secure_is_explained_and_not_tried_again() {
     let not_tls = http("200 OK", SECRET).into_bytes();
     let bad_certificate = tls_handshake_with_certificate(b"not a certificate");
