@@ -1,0 +1,179 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Tests only need pass or fail: without debug info they link faster and the cache is smaller.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+defaults:
+  run:
+    shell: bash
+
+# Both jobs skip pull requests from this repository's own feat/ branches: the push already
+# tested that commit, and the minutes of a private repository are limited.
+jobs:
+  linux:
+    if: >-
+      github.event_name != 'pull_request' || !startsWith(github.head_ref, 'feat/') ||
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Without a name, rustup installs what rust-toolchain.toml asks for.
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+      - run: cargo fmt --all --check
+      # Headers for the xkbcommon and yeslogic-fontconfig-sys crates; Wayland is loaded at run time.
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libfontconfig-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          # A failing test must not throw away the compiled dependencies.
+          cache-on-failure: true
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  windows:
+    if: >-
+      github.event_name != 'pull_request' || !startsWith(github.head_ref, 'feat/') ||
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      EXE: target\x86_64-pc-windows-msvc\release\univerxetranxlate.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          cache-on-failure: true
+
+      # GPUI finds fxc.exe through the Windows SDK's registry entry, so PATH does not matter.
+      # The C runtime is linked in because a clean Windows has no vcruntime140.dll, and the
+      # runner's home directory is kept out of the panic messages.
+      - name: Build the release .exe
+        id: build
+        run: |
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS =
+            "-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=~"
+          cargo build --release --locked -p univerxetranxlate --target $env:TARGET
+
+      - name: Check that the .exe is self-contained
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' |
+            Select-Object -Last 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          $output = & $dumpbin /nologo /dependents $env:EXE
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed: $output" }
+          $dlls = @($output | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() })
+          if (-not $dlls) { throw "dumpbin listed no DLLs: $output" }
+          "Size: {0:N1} MB. Imported DLLs:" -f ((Get-Item $env:EXE).Length / 1MB)
+          $dlls
+          $runtime = $dlls -match '^(vcruntime|msvcp|msvcr|concrt|libgcc|libstdc|libwinpthread)'
+          if ($runtime) { throw "A clean Windows lacks: $runtime" }
+
+          $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($env:EXE))
+          if ($text.Contains($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)) {
+            "::warning::The .exe contains the build machine's home path ($env:USERPROFILE)"
+          } else {
+            "The .exe does not contain $env:USERPROFILE"
+          }
+
+      - name: Smoke test (--help)
+        run: |
+          & $env:EXE --help
+          if ($LASTEXITCODE -ne 0) { throw "--help exited with $LASTEXITCODE" }
+
+      # Uploaded before the tests, so a failing test does not withhold the .exe.
+      - name: Upload the .exe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: univerxetranxlate-windows-x86_64
+          path: ${{ env.EXE }}
+          if-no-files-found: error
+          retention-days: 7
+
+      # Informative: a failure here shows as an annotation but does not fail the job.
+      - name: Demo screenshot (informative)
+        id: demo
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          $dir = "$env:RUNNER_TEMP\demo"
+          New-Item -ItemType Directory $dir | Out-Null
+          "Session {0}, interactive: {1}" -f (Get-Process -Id $PID).SessionId, [Environment]::UserInteractive
+
+          $demo = Start-Process (Resolve-Path $env:EXE) -ArgumentList '--demo' -NoNewWindow -PassThru `
+            -RedirectStandardOutput "$dir\stdout.txt" -RedirectStandardError "$dir\stderr.txt"
+          $null = $demo.Handle # without this, ExitCode stays empty
+          try {
+            Start-Sleep -Seconds 8
+            $demo.Refresh()
+            $exited = $demo.HasExited
+            $result = if ($exited) {
+              "the demo exited by itself with code $($demo.ExitCode)"
+            } else {
+              "the demo was still running after 8 seconds, main window handle $($demo.MainWindowHandle)"
+            }
+
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $screen = [Windows.Forms.SystemInformation]::VirtualScreen
+            $image = [Drawing.Bitmap]::new($screen.Width, $screen.Height)
+            $graphics = [Drawing.Graphics]::FromImage($image)
+            $graphics.CopyFromScreen($screen.Location, [Drawing.Point]::Empty, $screen.Size)
+            $image.Save("$dir\desktop.png", [Drawing.Imaging.ImageFormat]::Png)
+            $result += "; screenshot of $($screen.Width)x$($screen.Height) saved"
+          } finally {
+            if (-not $demo.HasExited) { Stop-Process -InputObject $demo -Force }
+            "Demo result: $result" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+            "Demo output:"
+            Get-Content "$dir\stdout.txt", "$dir\stderr.txt"
+          }
+          if ($exited) { throw $result }
+
+      - name: Upload the demo screenshot
+        if: ${{ !cancelled() && steps.demo.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: demo-screenshot
+          path: ${{ runner.temp }}/demo
+          if-no-files-found: warn
+          retention-days: 7
+
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # One test at a time: the platform tests share the desktop's clipboard, focus and keyboard.
+      # They run even if clippy fails, so one run reports both.
+      - run: cargo test --workspace --locked -- --test-threads=1
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
