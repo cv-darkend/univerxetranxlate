@@ -87,20 +87,35 @@ jobs:
             "-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=~"
           cargo build --release --locked -p univerxetranxlate --target $env:TARGET
 
+      # Every DLL here comes with Windows 10 1703 and later; add one only after checking that.
+      # 1703 is the first version with icuuc.dll. The api-ms-win-* names are API sets, not files:
+      # Windows has had the shcore one since 8.1 and the others since 8. A newer version of a set
+      # has another name and can need a newer Windows, so each one is listed in full.
       - name: Check that the .exe is self-contained
         run: |
+          $systemDlls = -split '
+            advapi32.dll bcryptprimitives.dll combase.dll comctl32.dll crypt32.dll d3d11.dll
+            dcomp.dll dwmapi.dll dwrite.dll dxgi.dll gdi32.dll icuuc.dll imm32.dll kernel32.dll
+            ntdll.dll ole32.dll oleaut32.dll shell32.dll uiautomationcore.dll user32.dll
+            userenv.dll winmm.dll ws2_32.dll
+            api-ms-win-core-synch-l1-2-0.dll
+            api-ms-win-core-winrt-error-l1-1-0.dll
+            api-ms-win-core-winrt-l1-1-0.dll
+            api-ms-win-shcore-scaling-l1-1-1.dll
+          '
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' |
             Select-Object -Last 1
           if (-not $dumpbin) { throw "dumpbin.exe not found" }
           $output = & $dumpbin /nologo /dependents $env:EXE
           if ($LASTEXITCODE -ne 0) { throw "dumpbin failed: $output" }
-          $dlls = @($output | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() })
+          $dlls = @($output | Where-Object { $_ -match '^\s+\S+\.\w+\s*$' } | ForEach-Object { $_.Trim() })
           if (-not $dlls) { throw "dumpbin listed no DLLs: $output" }
           "Size: {0:N1} MB. Imported DLLs:" -f ((Get-Item $env:EXE).Length / 1MB)
           $dlls
-          $runtime = $dlls -match '^(vcruntime|msvcp|msvcr|concrt|libgcc|libstdc|libwinpthread)'
-          if ($runtime) { throw "A clean Windows lacks: $runtime" }
+          # -notin ignores case.
+          $unknown = @($dlls | Where-Object { $_ -notin $systemDlls })
+          if ($unknown) { throw "Not in the list of Windows system DLLs: $($unknown -join ', ')" }
 
           $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($env:EXE))
           if ($text.Contains($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)) {

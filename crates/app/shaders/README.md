@@ -23,8 +23,10 @@ crates/app/shaders/regenerate.sh
 ```
 
 It needs `cargo`, `x86_64-w64-mingw32-gcc` and Wine. It finds the source in the Cargo registry,
-checks its hash, builds `compile.c` and runs it under Wine once per shader. The same Wine version
-gives identical files; another version may give different, equivalent bytecode.
+checks its hash, builds `compile.c` and runs it under Wine once per shader. It makes Wine use its
+own `d3dcompiler_47.dll`, even in a prefix that has Microsoft's, and prints the Wine version: if it
+is not the one above, update it there. The same Wine version gives identical files; another version
+may give different, equivalent bytecode.
 
 Older compilers can fail: vkd3d-compiler 1.19 rejects `SV_ClipDistance`. Fedora 45's Wine 11.23
 packages lack the `winmd` files, so creating a new Wine prefix hangs; use an existing prefix.
