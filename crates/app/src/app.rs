@@ -9,7 +9,9 @@ use std::thread;
 use gpui::{App, QuitMode};
 use univerxetranxlate_core::mymemory::MyMemory;
 use univerxetranxlate_core::translate::Language;
-use univerxetranxlate_platform::{HOTKEY, native, show_error};
+#[cfg(target_os = "linux")]
+use univerxetranxlate_platform::HOTKEY;
+use univerxetranxlate_platform::{UnsupportedPlatform, native, show_error};
 
 use crate::popup;
 use crate::screen::GpuiScreen;
@@ -17,15 +19,21 @@ use crate::session::Session;
 
 /// Runs until the user ends the process. It only returns if the program could not start.
 pub fn run(target: Language) -> Result<(), String> {
-    let platform = native().map_err(|error| format!("{error}. Here only --demo works."))?;
+    let platform = native().map_err(|error| match error {
+        UnsupportedPlatform::NoWayland => error.to_string(),
+        _ => format!("{error}. Here only --demo works."),
+    })?;
     let (pressed, presses) = async_channel::unbounded();
-    let _registration = platform
+    #[cfg(target_os = "linux")]
+    println!("Asking the desktop for {HOTKEY}. If it opens a window, accept the keys there.");
+    let registration = platform
         .register_hotkey(Box::new(move || {
             // It only fails when the program is ending.
             let _ = pressed.try_send(());
         }))
         .map_err(|error| error.to_string())?;
 
+    let keys = registration.keys().to_owned();
     let started = Arc::new(AtomicBool::new(false));
     report_panics(Arc::clone(&started));
     gpui_platform::application()
@@ -38,7 +46,7 @@ pub fn run(target: Language) -> Result<(), String> {
             };
             let translator = Arc::new(MyMemory::new());
             println!(
-                "univerxetranxlate is ready: select text in any application and press {HOTKEY}.\n\
+                "univerxetranxlate is ready: select text in any application and press {keys}.\n\
                  It is translated into \"{target}\" by MyMemory (https://mymemory.translated.net), \
                  which gets the text.\n\
                  To quit, press Ctrl+C here or close this window."

@@ -11,7 +11,8 @@ Usage: univerxetranxlate [OPTIONS]
 
 Without --demo it keeps running: select text in any application and press
 Ctrl+Q. To quit, press Ctrl+C in its console or close the console.
-Only Windows is supported for now; other systems can only run --demo.
+It works on Windows, and on Linux in a Wayland session. There the desktop asks
+once whether you accept the hotkey, and you can choose other keys.
 
 Options:
       --to <CODE>  Language to translate into, such as en or zh-CN [default: es]

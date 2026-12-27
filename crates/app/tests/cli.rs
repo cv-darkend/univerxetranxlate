@@ -31,7 +31,8 @@ Usage: univerxetranxlate [OPTIONS]
 
 Without --demo it keeps running: select text in any application and press
 Ctrl+Q. To quit, press Ctrl+C in its console or close the console.
-Only Windows is supported for now; other systems can only run --demo.
+It works on Windows, and on Linux in a Wayland session. There the desktop asks
+once whether you accept the hotkey, and you can choose other keys.
 
 Options:
       --to <CODE>  Language to translate into, such as en or zh-CN [default: es]
@@ -95,20 +96,23 @@ fn a_wrong_target_language_fails_with_a_clear_error() {
     }
 }
 
-/// On Windows it registers the hotkey and keeps running: see `tests/windows.rs`.
-#[cfg(not(windows))]
+/// With a desktop it registers the hotkey and keeps running, so this must not find one.
+#[cfg(target_os = "linux")]
 #[test]
-fn an_unsupported_system_says_so() {
+fn without_a_wayland_session_it_says_what_it_needs() {
     for args in [&[][..], &["--to", "en"]] {
-        let output = run(args);
+        let output = Command::new(env!("CARGO_BIN_EXE_univerxetranxlate"))
+            .args(args)
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .output()
+            .expect("the binary runs");
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert_eq!(stdout(&output), "", "{args:?}");
         assert_eq!(
             stderr(&output),
-            format!(
-                "error: {} is not supported yet; only Windows is. Here only --demo works.\n",
-                std::env::consts::OS
-            ),
+            "error: no Wayland session was found; on Linux the program needs one and does not \
+             work with X11\n",
             "{args:?}"
         );
     }

@@ -1,17 +1,22 @@
 # univerxetranxlate
 
-A desktop translator for Windows, written in Rust with [GPUI](https://gpui.rs): select text in any
-application, press a hotkey and read the translation in a small popup. Inspired by
+A desktop translator for Windows and Linux, written in Rust with [GPUI](https://gpui.rs): select
+text in any application, press a hotkey and read the translation in a small popup. Inspired by
 [QTranslate](https://github.com/ahatem/QTranslate); this is new code, not a port.
 
 ## Status
 
-Early technical spike for Windows x86_64: the hotkey, the translation and the popup work, without a
-tray icon, settings or an installer. It is not yet tested by hand on a real Windows PC. The
-workspace also builds and runs its tests on Linux, where only the demo is available and needs
-Wayland.
+Early technical spike for x86_64: the hotkey, the translation and the popup work, without a tray
+icon, settings or an installer.
+
+- Windows: not yet tested by hand on a real PC.
+- Linux: made for KDE Plasma 6 on Wayland, and tested on a virtual one. Other Wayland desktops need
+  the protocols `ext_data_control_manager_v1` and `zwlr_layer_shell_v1` and the `GlobalShortcuts`
+  portal; the program says which one is missing. X11 is not supported.
 
 ## Use
+
+### On Windows
 
 Start `univerxetranxlate.exe`. Its console window says when the hotkey is ready and has to stay
 open.
@@ -28,6 +33,34 @@ can be ignored, because the program may take it for its own; press it again.
 
 If another program already uses `Ctrl+Q`, the program says so in a window and ends. It also ends, and
 says where it failed, after an internal failure.
+
+### On Linux
+
+The desktop gives hotkeys only to programs that it knows, so run this once. It writes one small file
+that names the program; it does not add it to the menu:
+
+```sh
+mkdir -p ~/.local/share/applications && printf '[Desktop Entry]\nType=Application\nName=univerxetranxlate\nNoDisplay=true\n' > ~/.local/share/applications/io.github.cv_darkend.univerxetranxlate.desktop
+```
+
+Then start `univerxetranxlate` in a terminal, which has to stay open. The first time, the desktop
+opens a window that asks whether the program may have `Ctrl+Q`. Accept it there or choose other keys;
+Plasma warns that `Ctrl+Q` is also the usual key to quit. The terminal then says which keys are in
+force. Later you can change them in the shortcuts page of the system settings, and also there if you
+refused.
+
+**While the program runs, `Ctrl+Q` no longer quits other applications.** Choose other keys if you
+use it for that.
+
+1. Select text in any application and press the hotkey.
+2. A popup next to the cursor shows the translation, or why there is none. **Copy** puts the
+   translation on the clipboard.
+3. Press Esc or click in another window to close the popup.
+
+To quit, press Ctrl+C in the terminal. What you copied from the popup leaves the clipboard then,
+unless a clipboard manager keeps it, as the one of Plasma does.
+
+### Language
 
 The translation is into Spanish; `--to` changes that, and the source language is detected:
 
@@ -50,6 +83,9 @@ a log.
 - MyMemory translates about 5000 characters a day without an account. Long text needs several
   requests, one after another. Closing the popup or pressing `Ctrl+Q` again stops the ones that were
   not sent yet.
+
+On Windows:
+
 - To read the selection the program sends Ctrl+C to the application and then restores the
   clipboard. Text, images, copied files and the private formats of applications come back; metafiles
   and live links to an OLE object do not.
@@ -63,6 +99,17 @@ a log.
 - In windows that run as administrator the answer is "No text was selected", unless this program
   runs as administrator too. It is also the answer for copies that a password manager marks as
   private.
+
+On Linux:
+
+- The program reads the primary selection, the text that a middle click pastes. It sends no keys and
+  does not touch the clipboard. Many applications leave the last selection there: without a new one,
+  the hotkey translates the earlier text again, even that of another application. An application
+  that does not fill it gives "No text was selected".
+- What a password manager marks as private also counts as no text.
+- An application that takes more than a second to deliver its text gets no translation.
+- A click on something that never takes the focus, such as the empty part of a panel, does not close
+  the popup.
 
 ## Demo
 
@@ -101,10 +148,16 @@ Needs the Visual Studio C++ build tools and the Windows SDK, whose `fxc.exe` com
 cargo build --release --locked
 ```
 
-### On Linux, for development
+### On Linux
 
 Needs a C compiler and the headers of xkbcommon and fontconfig (Fedora: `libxkbcommon-devel` and
 `fontconfig-devel`; Debian and Ubuntu: `libxkbcommon-dev` and `libfontconfig-dev`).
+
+```sh
+cargo build --release --locked -p univerxetranxlate
+```
+
+The result is `target/release/univerxetranxlate`. For development:
 
 ```sh
 cargo run -- --demo
@@ -118,7 +171,7 @@ using, with `cargo test --workspace --locked -- --test-threads=1`.
 ## Layout
 
 - `crates/core`: logic without operating system or UI code.
-- `crates/platform`: operating system integration; only Windows is planned for now.
+- `crates/platform`: operating system integration, for Windows and for Linux with Wayland.
 - `crates/app`: the `univerxetranxlate` program and its popup.
 
 ## License

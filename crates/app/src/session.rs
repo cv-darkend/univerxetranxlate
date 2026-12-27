@@ -279,6 +279,7 @@ mod tests {
     use super::*;
 
     const MONITOR: CursorMonitor = CursorMonitor {
+        name: None,
         cursor: PhysicalPoint { x: 100, y: 200 },
         work_area: PhysicalRect {
             x: 0,
@@ -352,10 +353,12 @@ mod tests {
             Ok(MONITOR)
         }
 
+        #[cfg(windows)]
         fn set_window_rect(&self, _: isize, _: PhysicalRect) -> Result<PhysicalRect, OsError> {
             unreachable!("only the screen moves windows")
         }
 
+        #[cfg(windows)]
         fn show_in_front(&self, _: isize) -> Result<bool, OsError> {
             unreachable!("only the screen shows windows")
         }
@@ -833,6 +836,7 @@ mod tests {
         );
         // On a monitor at 150 % left of the main one, with the cursor in its last corner.
         let monitor = CursorMonitor {
+            name: None,
             cursor: PhysicalPoint { x: -1, y: 1030 },
             work_area: PhysicalRect {
                 x: -1920,

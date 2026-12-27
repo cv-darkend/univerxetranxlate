@@ -5251,6 +5251,7 @@ dependencies = [
  "raw-window-handle",
  "univerxetranxlate-core",
  "univerxetranxlate-platform",
+ "uuid",
  "windows-sys 0.101.0",
 ]
 
@@ -5269,6 +5270,14 @@ dependencies = [
 name = "univerxetranxlate-platform"
 version = "0.1.0"
 dependencies = [
+ "ashpd 0.14.3",
+ "async-channel",
+ "async-io",
+ "futures-lite",
+ "rustix",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
  "windows-sys 0.101.0",
 ]
 

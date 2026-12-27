@@ -45,6 +45,7 @@ impl Desktop for Windows {
             return Err(OsError::new("GetDpiForMonitor", result.cast_unsigned()));
         }
         Ok(CursorMonitor {
+            name: None,
             cursor: PhysicalPoint {
                 x: cursor.x,
                 y: cursor.y,

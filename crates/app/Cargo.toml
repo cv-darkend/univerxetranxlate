@@ -15,6 +15,10 @@ gpui_platform.workspace = true
 async-channel.workspace = true
 raw-window-handle.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The same version and feature as GPUI, whose identifiers of monitors it has to match.
+uuid = { version = "1.30.0", features = ["v5"] }
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
