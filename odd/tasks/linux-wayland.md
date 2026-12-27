@@ -18,8 +18,8 @@ Out of scope: tray, start at login, packages, other providers, tuning for GNOME 
 
 ## Tasks
 
-- [ ] T1 — Platform crate: hotkey, selection, copy, support check (S2, S3, S5, S8) — writer — commit: pending
-- [ ] T2 — App: popup on Wayland and the whole flow; README, help (S1, S4, S6, S7) — writer — commit: pending
+- [x] T1 — Platform crate: hotkey, selection, copy, support check (S2, S3, S5, S8) — writer — commit: 0d6092b
+- [x] T2 — App: popup on Wayland and the whole flow; README, help (S1, S4, S6, S7) — writer — commit: 0d6092b
 - [ ] T3 — CI, review and the user's try on this computer (S1-S7) — parent, then user — commit: pending
 
 ## Log
@@ -28,3 +28,5 @@ Out of scope: tray, start at login, packages, other providers, tuning for GNOME 
 - L2 (user, 2026-12-27): "Pero me referia para linux, o solo quedo hecho para windows?" Asked when to do it, the user chose "Hacerla ahora (recomendado): Ctrl+Q completo en tu KDE con Wayland. La versión de Windows sigue sus pruebas en paralelo."
 - L3 (parent, read on the user's session): KWin 6.8.4 offers `ext_data_control_manager_v1`, `zwlr_layer_shell_v1` v5, `zwp_primary_selection_device_manager_v1`, `wp_fractional_scale_manager_v1` and `xdg_activation_v1`; the `GlobalShortcuts` portal is version 2. gpui 0.3.0 has `WindowKind::LayerShell`. No `Ctrl+Q` is in `kglobalshortcutsrc`.
 - L4 (parent): `Ctrl+Q` quits many KDE applications. While this program runs, the global shortcut wins over that; the README has to say so.
+- L5 (T1-T2 evidence, 0d6092b): the whole flow works in a private headless Plasma/KWin 6.8.4 with two outputs at scales 1.5 and 1: place, corner, fullscreen, Copy, Esc, click outside, second press, held keys, nothing selected, private content, silent owners, dialog accepted and refused, portal killed and back, second copy, missing pieces. 156 tests, reran by the parent; clippy on both targets; `cargo build-windows` and the same Windows dependency tree. First frame 52-126 ms after the press, translation 1.1-1.4 s. The portal needs an installed .desktop file for a program outside a Flatpak; the program prints the command.
+- L6 (known limits): a press without a new selection translates the last one again; a click on an empty part of the panel does not close the popup; with KWin's strictest focus-stealing prevention Esc needs a click first; selections of the user's own applications are unproven until T3.
