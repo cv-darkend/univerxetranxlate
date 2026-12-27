@@ -1,0 +1,125 @@
+//! The cursor, its monitor, and the place of a window.
+
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
+    MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetWindowRect, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
+    USER_DEFAULT_SCREEN_DPI,
+};
+
+use super::{Windows, last_error};
+use crate::{CursorMonitor, Desktop, OsError, PhysicalPoint, PhysicalRect};
+
+impl Desktop for Windows {
+    fn cursor_monitor(&self) -> Result<CursorMonitor, OsError> {
+        let _pixels = PhysicalPixels::enter()?;
+        let mut cursor = POINT::default();
+        // SAFETY: the point is a local that the call fills in.
+        if unsafe { GetCursorPos(&mut cursor) } == 0 {
+            return Err(last_error("GetCursorPos"));
+        }
+        // SAFETY: it takes plain values. With this flag there is always a monitor.
+        let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the structure is a local that states its own size.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return Err(last_error("GetMonitorInfoW"));
+        }
+        let (mut dpi, mut dpi_y) = (0, 0);
+        // SAFETY: both numbers are locals that the call fills in.
+        let result = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) };
+        if result < 0 {
+            return Err(OsError::new("GetDpiForMonitor", result.cast_unsigned()));
+        }
+        Ok(CursorMonitor {
+            cursor: PhysicalPoint {
+                x: cursor.x,
+                y: cursor.y,
+            },
+            work_area: rect_from(info.rcWork),
+            // Windows always gives the same value for both axes.
+            scale: dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32,
+        })
+    }
+
+    fn set_window_rect(&self, window: isize, rect: PhysicalRect) -> Result<PhysicalRect, OsError> {
+        let _pixels = PhysicalPixels::enter()?;
+        let window = window as HWND;
+        let mut actual = move_window(window, rect)?;
+        // Arriving at a monitor with another DPI makes a window resize itself. Once it is there,
+        // the same rectangle stays.
+        if actual != rect {
+            actual = move_window(window, rect)?;
+        }
+        Ok(actual)
+    }
+}
+
+/// Moves the window once and returns where it ended up.
+fn move_window(window: HWND, rect: PhysicalRect) -> Result<PhysicalRect, OsError> {
+    // SAFETY: Windows checks the handle and fails if it is not a window.
+    let moved = unsafe {
+        SetWindowPos(
+            window,
+            null_mut(),
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+        )
+    };
+    if moved == 0 {
+        return Err(last_error("SetWindowPos"));
+    }
+    let mut actual = RECT::default();
+    // SAFETY: Windows checks the handle, and the rectangle is a local that the call fills in.
+    if unsafe { GetWindowRect(window, &mut actual) } == 0 {
+        return Err(last_error("GetWindowRect"));
+    }
+    Ok(rect_from(actual))
+}
+
+fn rect_from(rect: RECT) -> PhysicalRect {
+    PhysicalRect {
+        x: rect.left,
+        y: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+    }
+}
+
+/// Makes this thread use physical pixels, whatever the process is set to, until it is dropped.
+struct PhysicalPixels {
+    previous: DPI_AWARENESS_CONTEXT,
+}
+
+impl PhysicalPixels {
+    fn enter() -> Result<Self, OsError> {
+        // SAFETY: the argument is one of the constants that Windows defines.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if previous.is_null() {
+            return Err(last_error("SetThreadDpiAwarenessContext"));
+        }
+        Ok(Self { previous })
+    }
+}
+
+impl Drop for PhysicalPixels {
+    fn drop(&mut self) {
+        // SAFETY: the value came from the same function on this thread.
+        unsafe { SetThreadDpiAwarenessContext(self.previous) };
+    }
+}

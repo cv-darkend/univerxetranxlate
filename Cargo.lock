@@ -5265,6 +5265,9 @@ dependencies = [
 [[package]]
 name = "univerxetranxlate-platform"
 version = "0.1.0"
+dependencies = [
+ "windows-sys 0.101.0",
+]
 
 [[package]]
 name = "untrusted"
