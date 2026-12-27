@@ -5,7 +5,7 @@
 #![cfg(windows)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::ptr::{null, null_mut};
@@ -14,16 +14,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use univerxetranxlate_platform::native;
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY,
     VK_C, VK_CONTROL, VK_ESCAPE, VK_Q,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, FindWindowW, GWL_EXSTYLE, GetDlgItem,
-    GetForegroundWindow, GetWindowLongW, GetWindowRect, IsWindowVisible, MSG, PM_REMOVE,
-    PeekMessageW, PostMessageW, SendMessageW, SetForegroundWindow, TranslateMessage, WM_CLOSE,
-    WM_GETTEXT, WM_KEYDOWN, WM_SETTEXT, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW, GWL_EXSTYLE,
+    GetClassNameW, GetDlgItem, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    SendMessageW, SetForegroundWindow, TranslateMessage, WM_CLOSE, WM_GETTEXT, WM_GETTEXTLENGTH,
+    WM_KEYDOWN, WM_SETTEXT, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::w;
 
@@ -32,6 +36,8 @@ static DESKTOP: Mutex<()> = Mutex::new(());
 thread_local! {
     /// How many times a window of this thread got the C of a Ctrl+C.
     static COPIES: Cell<u32> = const { Cell::new(0) };
+    /// Each window that had the focus while this thread waited, and since when.
+    static FOCUS: RefCell<Vec<(Instant, isize, String)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The program, ended even if the test fails.
@@ -57,6 +63,84 @@ impl Drop for Program {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+        if thread::panicking()
+            && let Some(mut stderr) = self.0.stderr.take()
+        {
+            let mut errors = String::new();
+            let _ = stderr.read_to_string(&mut errors);
+            eprintln!("Error output of the program: {errors:?}");
+        }
+    }
+}
+
+/// Tells what a window is, without its title.
+fn describe(window: HWND) -> String {
+    if window.is_null() {
+        return "none".to_owned();
+    }
+    let mut class = [0; 256];
+    let mut program = [0; 1024];
+    let (mut process, mut program_length) = (0, program.len() as u32);
+    let mut rect = RECT::default();
+    // SAFETY: Windows checks the handles, null included. The buffers are as long as stated, and the
+    // rest are locals that the calls fill in.
+    let (class_length, visible) = unsafe {
+        GetWindowThreadProcessId(window, &mut process);
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        let found =
+            QueryFullProcessImageNameW(handle, 0, program.as_mut_ptr(), &mut program_length);
+        if found == 0 {
+            program_length = 0;
+        }
+        if !handle.is_null() {
+            CloseHandle(handle);
+        }
+        GetWindowRect(window, &mut rect);
+        (
+            GetClassNameW(window, class.as_mut_ptr(), class.len() as i32),
+            IsWindowVisible(window) != 0,
+        )
+    };
+    let class = String::from_utf16_lossy(&class[..class_length as usize]);
+    let program = String::from_utf16_lossy(&program[..program_length as usize]);
+    let place = (rect.left, rect.top, rect.right, rect.bottom);
+    format!(
+        "{window:?} class {class:?}, process {process} {program:?}, visible: {visible}, {place:?}"
+    )
+}
+
+/// Notes the window that has the focus, if it is another one than the last time.
+fn note_focus() {
+    // SAFETY: it takes nothing.
+    let window = unsafe { GetForegroundWindow() };
+    FOCUS.with_borrow_mut(|history| {
+        if history.last().is_none_or(|last| last.1 != window as isize) {
+            history.push((Instant::now(), window as isize, describe(window)));
+        }
+    });
+}
+
+/// Says what is on the screen if the test fails. Make it last, so that it goes first.
+struct ExplainFailure;
+
+impl Drop for ExplainFailure {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        // SAFETY: it takes nothing.
+        let focused = unsafe { GetForegroundWindow() };
+        eprintln!("Window with the focus: {}", describe(focused));
+        eprintln!("Popups, hidden ones included:");
+        for window in popups() {
+            eprintln!("- {}", describe(window));
+        }
+        eprintln!("The focus until now:");
+        FOCUS.with_borrow(|history| {
+            for (since, _, window) in history {
+                eprintln!("- {:.3} s ago: {window}", since.elapsed().as_secs_f32());
+            }
+        });
     }
 }
 
@@ -64,6 +148,7 @@ impl Drop for Program {
 fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !condition() {
+        note_focus();
         assert!(Instant::now() < deadline, "timeout: {what}");
         let mut message = MSG::default();
         // SAFETY: the message is a local that these calls fill in and read.
@@ -78,6 +163,7 @@ fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
         }
         thread::sleep(Duration::from_millis(5));
     }
+    note_focus();
 }
 
 fn tap(keys: &[VIRTUAL_KEY]) {
@@ -187,6 +273,8 @@ impl OtherApplication {
         // everything.
         unsafe {
             SendMessageW(self.0, WM_SETTEXT, 0, text.as_ptr() as isize);
+            // Shorter text would be sent to the translation service.
+            assert_eq!(SendMessageW(self.0, WM_GETTEXTLENGTH, 0, 0), 2001);
             SendMessageW(self.0, EM_SETSEL, 0, -1);
         }
     }
@@ -212,13 +300,26 @@ impl Drop for OtherApplication {
     }
 }
 
-/// The popup on the screen. The name is that of GPUI's window class.
-fn popup() -> Option<HWND> {
-    // SAFETY: the class name is a constant that ends in zero, and Windows checks the handle.
-    unsafe {
-        let window = FindWindowW(w!("Zed::Window"), null());
-        (!window.is_null() && IsWindowVisible(window) != 0).then_some(window)
+/// Every popup, also those that are hidden before they open and after they close.
+fn popups() -> Vec<HWND> {
+    let mut found = Vec::new();
+    let mut last = null_mut();
+    loop {
+        // SAFETY: the name is that of GPUI's window class and ends in zero. Windows looks from the
+        // last window on, or from the start if it is null.
+        last = unsafe { FindWindowExW(null_mut(), last, w!("Zed::Window"), null()) };
+        if last.is_null() || found.contains(&last) {
+            return found;
+        }
+        found.push(last);
     }
+}
+
+/// The popup on the screen.
+fn popup() -> Option<HWND> {
+    // SAFETY: Windows checks the handle.
+    let is_visible = |window: &HWND| unsafe { IsWindowVisible(*window) } != 0;
+    popups().into_iter().find(is_visible)
 }
 
 /// Nothing is selected, or too much, so this needs no network.
@@ -240,6 +341,7 @@ fn each_press_opens_a_popup_with_the_focus_until_esc_or_another_window_closes_it
         program.is_running()
     );
     let other = OtherApplication::new();
+    let _explain = ExplainFailure;
 
     let press = |previous: Option<HWND>| {
         tap(&[VK_CONTROL, VK_Q]);
@@ -250,6 +352,8 @@ fn each_press_opens_a_popup_with_the_focus_until_esc_or_another_window_closes_it
         });
         popup().unwrap()
     };
+    // As a person does, who first has to see the popup.
+    let look_at_it = || thread::sleep(Duration::from_millis(100));
     let open = || {
         other.take_focus();
         press(None)
@@ -284,8 +388,12 @@ fn each_press_opens_a_popup_with_the_focus_until_esc_or_another_window_closes_it
     wait_until("Esc closes the popup", || popup().is_none());
 
     open();
+    look_at_it();
     other.take_focus();
     wait_until("losing the focus closes the popup", || popup().is_none());
+    // SAFETY: it takes nothing.
+    let focused = unsafe { GetForegroundWindow() };
+    assert_eq!(focused, other.0, "the popup took the focus back");
 
     // The focus has to go back to the application by itself, before the next capture.
     let previous = open();

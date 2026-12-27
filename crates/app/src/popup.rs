@@ -10,6 +10,7 @@ use gpui::{
 use univerxetranxlate_core::demo::{SAMPLES, Sample};
 
 use crate::direction::{paragraphs, right_to_left_rows};
+use crate::screen::native_handle;
 use crate::session::{Content, Focus};
 
 actions!(popup, [Close]);
@@ -82,12 +83,15 @@ impl Popup {
         cx.on_release(|_, _| on_close()).detach();
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        cx.observe_window_activation(window, |popup, window, _| {
-            if popup.focus.lost(window.is_window_active()) {
-                window.remove_window();
-            }
-        })
-        .detach();
+        // With a system window, `GpuiScreen` watches the focus.
+        if native_handle(window).is_none() {
+            cx.observe_window_activation(window, |popup, window, _| {
+                if popup.focus.lost(window.is_window_active()) {
+                    window.remove_window();
+                }
+            })
+            .detach();
+        }
         let mut focus = Focus::default();
         focus.lost(window.is_window_active());
         Self {

@@ -11,15 +11,15 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use univerxetranxlate_platform::{
-    CopyTextError, HotkeyError, HotkeyRegistration, PhysicalPoint, PhysicalRect, Platform,
-    SelectionError, native,
+    CopyTextError, Foreground, HotkeyError, HotkeyRegistration, PhysicalPoint, PhysicalRect,
+    Platform, SelectionError, native,
 };
 use windows_sys::Win32::Foundation::{FALSE, GetLastError, HWND, RECT, STATUS_CONTROL_C_EXIT};
 use windows_sys::Win32::System::Console::{
@@ -39,10 +39,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, SetFocus, VIRTUAL_KEY, VK_C, VK_F, VK_LCONTROL, VK_LSHIFT, VK_Q,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowRect,
-    GetWindowTextW, HWND_MESSAGE, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
-    PostThreadMessageW, SendMessageW, SetCursorPos, SetForegroundWindow, TranslateMessage, WM_COPY,
-    WM_KEYDOWN, WM_NULL, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDesktopWindow,
+    GetForegroundWindow, GetWindowRect, GetWindowTextW, HWND_MESSAGE, IsWindowVisible, MSG,
+    PM_REMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, SendMessageW, SetCursorPos,
+    SetForegroundWindow, TranslateMessage, WM_COPY, WM_KEYDOWN, WM_NULL, WM_WINDOWPOSCHANGED,
+    WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::w;
 
@@ -1179,6 +1180,103 @@ fn a_hidden_window_is_shown_in_its_place_and_takes_the_focus() {
         (40, 50, 340, 170)
     );
     assert!(platform().show_in_front(window as isize).is_err());
+}
+
+/// A window without anything in it, hidden and in no place that matters.
+fn hidden_window(class: *const u16) -> HWND {
+    // SAFETY: the caller gives a class that exists, and the other pointers may be null.
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class,
+            null(),
+            WS_POPUP,
+            40,
+            50,
+            300,
+            120,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    assert!(!window.is_null());
+    window
+}
+
+#[test]
+fn the_focus_is_told_apart_without_touching_any_window() {
+    let _desktop = desktop();
+    let platform = platform();
+    let window = hidden_window(w!("STATIC"));
+    let field = TextField::new(SELECTED, false);
+    assert_eq!(
+        platform.foreground(window as isize),
+        Foreground::Other(field.window)
+    );
+    assert_eq!(platform.foreground(field.window), Foreground::This);
+    // SAFETY: it only looks.
+    assert_eq!(unsafe { IsWindowVisible(window) }, 0);
+
+    // SAFETY: the window belongs to this thread.
+    unsafe { DestroyWindow(window) };
+    assert_eq!(platform.foreground(window as isize), Foreground::Gone);
+    assert_eq!(platform.foreground(0), Foreground::Gone);
+    // SAFETY: it takes nothing.
+    let of_the_system = unsafe { GetDesktopWindow() };
+    assert_eq!(
+        platform.foreground(of_the_system as isize),
+        Foreground::Gone,
+        "a window of another program can get the handle of one that is gone"
+    );
+}
+
+/// Where the focus goes while a window with [`leaves_while_it_shows`] is being shown.
+static NEXT_FOCUS: AtomicIsize = AtomicIsize::new(0);
+
+/// A window whose user goes to another one before it is ready.
+unsafe extern "system" fn leaves_while_it_shows(
+    window: HWND,
+    message: u32,
+    wide: usize,
+    long: isize,
+) -> isize {
+    if message == WM_WINDOWPOSCHANGED {
+        let next = NEXT_FOCUS.swap(0, Ordering::SeqCst);
+        if next != 0 {
+            // SAFETY: Windows checks the handle.
+            unsafe { SetForegroundWindow(next as HWND) };
+        }
+    }
+    // SAFETY: these are the arguments that Windows gave.
+    unsafe { DefWindowProcW(window, message, wide, long) }
+}
+
+#[test]
+fn a_new_window_does_not_take_the_focus_back_from_where_the_user_went() {
+    let _desktop = desktop();
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(leaves_while_it_shows),
+        lpszClassName: w!("univerxetranxlate test window"),
+        ..Default::default()
+    };
+    // SAFETY: the name ends in zero, and the function exists for as long as the process.
+    assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+    let window = hidden_window(class.lpszClassName);
+    let elsewhere = TextField::new(NEW, false);
+    let _application = TextField::new(SELECTED, false);
+    NEXT_FOCUS.store(elsewhere.window, Ordering::SeqCst);
+    let focused = platform().show_in_front(window as isize);
+    assert_eq!(NEXT_FOCUS.load(Ordering::SeqCst), 0, "it was not shown");
+    // The focus needs a moment to arrive.
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        (focused, platform().foreground(window as isize)),
+        (Ok(false), Foreground::Other(elsewhere.window))
+    );
+    // SAFETY: the window belongs to this thread.
+    unsafe { DestroyWindow(window) };
 }
 
 /// The Ctrl+C of a console reaches every program on it, so this runs in a process with a console

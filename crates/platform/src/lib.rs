@@ -112,7 +112,26 @@ pub trait Desktop: Send + Sync {
     ///
     /// The result tells whether it got the focus, which Windows can deny while the user works in
     /// another application. `window` and the thread follow the rules of [`Desktop::set_window_rect`].
+    ///
+    /// If the user goes to a third window meanwhile, the focus stays there.
     fn show_in_front(&self, window: isize) -> Result<bool, OsError>;
+
+    /// Tells which window has the focus, compared with `window`, one of this process. It only
+    /// looks, and any thread can call it.
+    fn foreground(&self, window: isize) -> Foreground;
+}
+
+/// Which window has the focus, as seen from one of this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Foreground {
+    /// That window itself.
+    This,
+    /// Another one, of any program, by its raw `HWND` value.
+    Other(isize),
+    /// None for the moment, as while the focus moves or the screen is locked.
+    Nobody,
+    /// That window does not exist any more.
+    Gone,
 }
 
 /// A point in physical pixels.

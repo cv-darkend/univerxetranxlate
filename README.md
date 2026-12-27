@@ -20,8 +20,8 @@ open.
 2. A popup next to the cursor shows the translation, or why there is none. **Copy** puts the
    translation on the clipboard.
 3. Press Esc or click anywhere else to close the popup. Windows can refuse to give it the focus, for
-   example over a program that runs as administrator; then close it with its button, or click on it
-   first.
+   example over a program that runs as administrator. Then it closes when you go to another window;
+   to close it without leaving that program, use its button, or click on it and press Esc.
 
 To quit, press Ctrl+C in the console or close it. A Ctrl+C less than two seconds after a `Ctrl+Q`
 can be ignored, because the program may take it for its own; press it again.

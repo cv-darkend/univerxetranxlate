@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use gpui::{AppContext, AsyncApp, Task, Window, WindowHandle, px, size};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use univerxetranxlate_platform::{CursorMonitor, OsError, PhysicalRect, Platform};
+use univerxetranxlate_platform::{CursorMonitor, Foreground, OsError, PhysicalRect, Platform};
 
 use crate::popup::{self, Copier, Popup};
-use crate::session::{Content, Screen, copy_translation, popup_rect, try_until};
+use crate::session::{Content, Next, Screen, Watch, copy_translation, popup_rect, try_until};
 
 #[derive(Clone)]
 pub struct GpuiScreen {
@@ -16,10 +16,8 @@ pub struct GpuiScreen {
     pub platform: Arc<dyn Platform>,
 }
 
-/// How long Windows may deny the focus to a new popup, for example while a menu is open. After
-/// that a click on the popup still gives it the focus.
-const FOCUS_ATTEMPTS: u32 = 20;
-const FOCUS_PAUSE: Duration = Duration::from_millis(100);
+/// How often an open popup looks at which window has the focus.
+const WATCH_PAUSE: Duration = Duration::from_millis(100);
 /// How long the window of a closed popup may take to go. GPUI destroys it in a later task.
 const CLOSE_ATTEMPTS: u32 = 50;
 const CLOSE_PAUSE: Duration = Duration::from_millis(10);
@@ -27,16 +25,8 @@ const CLOSE_PAUSE: Duration = Duration::from_millis(10);
 #[derive(Clone, Copy)]
 pub struct OpenPopup {
     window: WindowHandle<Popup>,
-    /// Nothing if GPUI had to show it.
-    shown: Option<Shown>,
-}
-
-/// A window that was shown without GPUI.
-#[derive(Clone, Copy)]
-struct Shown {
-    handle: isize,
-    rect: PhysicalRect,
-    focused: bool,
+    /// Nothing on systems without them.
+    handle: Option<isize>,
 }
 
 impl Screen for GpuiScreen {
@@ -51,6 +41,7 @@ impl Screen for GpuiScreen {
         content: Content,
         monitor: Option<CursorMonitor>,
         on_close: impl FnOnce() + 'static,
+        is_wanted: impl Fn() -> bool,
     ) -> Result<OpenPopup, String> {
         let screen = self.clone();
         let copier: Copier = Box::new(move |text| {
@@ -70,24 +61,29 @@ impl Screen for GpuiScreen {
 
         let mut cx = self.cx.clone();
         let handle = window.update(&mut cx, |_, window, _| native_handle(window));
-        let shown = handle
-            .ok()
-            .flatten()
-            .zip(monitor)
-            .and_then(|(handle, monitor)| {
-                let rect = popup_rect(&monitor, popup::WIDTH, popup::HEIGHT);
-                self.show_at(handle, rect).ok()
-            });
-        match shown {
-            Some(shown) if shown.focused => {}
-            Some(shown) => self.ask_for_focus_again(window, shown.handle),
-            None => {
-                // GPUI shows it in the middle of the main monitor. An error means that it is
-                // closed.
-                let _ = window.update(&mut cx, |_, window, _| window.activate_window());
-            }
+        let popup = OpenPopup {
+            window,
+            handle: handle.ok().flatten(),
+        };
+        // Nothing waits from here on, so no press can come between this and the end.
+        if !is_wanted() {
+            return Ok(popup);
         }
-        Ok(OpenPopup { window, shown })
+        let before = popup
+            .handle
+            .map(|handle| (handle, self.platform.foreground(handle)));
+        let focused = popup.handle.zip(monitor).and_then(|(handle, monitor)| {
+            let rect = popup_rect(&monitor, popup::WIDTH, popup::HEIGHT);
+            self.show_at(handle, rect).ok()
+        });
+        if focused.is_none() {
+            // GPUI shows it in the middle of the main monitor. An error means that it is closed.
+            let _ = window.update(&mut cx, |_, window, _| window.activate_window());
+        }
+        if let Some((handle, before)) = before {
+            self.watch(window, handle, Watch::new(before, focused == Some(true)));
+        }
+        Ok(popup)
     }
 
     fn show(&self, popup: OpenPopup, content: Content) {
@@ -102,10 +98,9 @@ impl Screen for GpuiScreen {
             .window
             .update(&mut self.cx.clone(), |_, window, _| window.remove_window());
         let is_gone = || {
-            // Leaving it where it is changes nothing, and fails once the window does not exist.
-            popup.shown.is_none_or(|Shown { handle, rect, .. }| {
-                self.platform.set_window_rect(handle, rect).is_err()
-            })
+            popup
+                .handle
+                .is_none_or(|handle| self.platform.foreground(handle) == Foreground::Gone)
         };
         try_until(CLOSE_ATTEMPTS, || self.pause(CLOSE_PAUSE), is_gone).await;
     }
@@ -114,28 +109,41 @@ impl Screen for GpuiScreen {
 impl GpuiScreen {
     /// Places and shows a window without GPUI, which puts borderless windows a bit off and can
     /// scale them twice. The window's procedure runs meanwhile, so nothing of GPUI may be borrowed.
-    fn show_at(&self, handle: isize, rect: PhysicalRect) -> Result<Shown, OsError> {
+    ///
+    /// Tells whether it got the focus.
+    fn show_at(&self, handle: isize, rect: PhysicalRect) -> Result<bool, OsError> {
         self.platform.set_window_rect(handle, rect)?;
         let focused = self.platform.show_in_front(handle)?;
         // A window that was hidden may only now take the scale of its monitor, and resize itself.
-        let rect = self.platform.set_window_rect(handle, rect)?;
-        Ok(Shown {
-            handle,
-            rect,
-            focused,
-        })
+        self.platform.set_window_rect(handle, rect)?;
+        Ok(focused)
     }
 
-    /// Without the focus, Esc and a click elsewhere do not reach the popup; only its button does.
-    fn ask_for_focus_again(&self, window: WindowHandle<Popup>, handle: isize) {
+    /// Closes the popup once the user goes elsewhere. It asks the system, because GPUI's events
+    /// tell about the activation inside this program, and can miss a focus that is lost at once.
+    fn watch(&self, window: WindowHandle<Popup>, handle: isize, mut watch: Watch) {
         let screen = self.clone();
         let task = async move |cx: &mut AsyncApp| {
-            let pause = || screen.pause(FOCUS_PAUSE);
-            let is_closed_or_focused = || {
-                window.update(cx, |_, _, _| ()).is_err()
-                    || screen.platform.show_in_front(handle).unwrap_or(true)
-            };
-            try_until(FOCUS_ATTEMPTS, pause, is_closed_or_focused).await;
+            loop {
+                screen.pause(WATCH_PAUSE).await;
+                // Its window can outlive it for a moment, and must not show again.
+                if window.update(cx, |_, _, _| ()).is_err() {
+                    return;
+                }
+                match watch.look(screen.platform.foreground(handle)) {
+                    Next::Wait => {}
+                    Next::AskForFocus => {
+                        if screen.platform.show_in_front(handle) == Ok(true) {
+                            watch.look(Foreground::This);
+                        }
+                    }
+                    Next::Close => {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                        return;
+                    }
+                    Next::Stop => return,
+                }
+            }
         };
         self.cx.spawn(task).detach();
     }
@@ -146,7 +154,7 @@ impl GpuiScreen {
 }
 
 /// The `HWND` of a window; nothing on other systems.
-fn native_handle(window: &Window) -> Option<isize> {
+pub fn native_handle(window: &Window) -> Option<isize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         _ => None,

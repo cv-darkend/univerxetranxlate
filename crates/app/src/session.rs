@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use univerxetranxlate_core::placement::{self, Point, Rect, Size};
 use univerxetranxlate_core::request::Requests;
 use univerxetranxlate_core::translate::{Language, Translator};
-use univerxetranxlate_platform::{CursorMonitor, PhysicalRect, Platform};
+use univerxetranxlate_platform::{CursorMonitor, Foreground, PhysicalRect, Platform};
 
 /// The space between the cursor and the popup, in logical pixels.
 const CURSOR_GAP: f32 = 12.0;
@@ -36,12 +36,13 @@ pub trait Screen {
     ) -> impl Future<Output = R>;
 
     /// Opens a popup with the focus, next to the cursor if its monitor is known. `on_close` runs
-    /// once it closes, whoever closes it.
+    /// once it closes, whoever closes it. If `is_wanted` says no when it is ready, it stays hidden.
     fn open(
         &self,
         content: Content,
         monitor: Option<CursorMonitor>,
         on_close: impl FnOnce() + 'static,
+        is_wanted: impl Fn() -> bool,
     ) -> impl Future<Output = Result<Self::Popup, String>>;
 
     /// Replaces the content, unless the user has closed the popup.
@@ -132,7 +133,10 @@ impl<S: Screen> Session<S> {
                 }
             }
         };
-        let popup = self.screen.open(content, monitor, on_close).await?;
+        let popup = self
+            .screen
+            .open(content, monitor, on_close, &is_wanted)
+            .await?;
         if !is_wanted() {
             self.screen.close(popup).await;
             return Ok(());
@@ -212,7 +216,56 @@ pub async fn try_until<P: Future<Output = ()>>(
     false
 }
 
-/// Tells when a popup loses the focus. One that never had it cannot lose it.
+/// How often a popup that never had the focus may ask for it again.
+const FOCUS_REQUESTS: u32 = 20;
+
+/// What to do with an open popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Wait,
+    AskForFocus,
+    Close,
+    /// It is closed already.
+    Stop,
+}
+
+/// Decides when an open popup closes because the user went elsewhere, from regular looks at the
+/// window that has the focus.
+pub struct Watch {
+    had_focus: bool,
+    /// The window that had the focus when the popup opened.
+    before: Foreground,
+    requests_left: u32,
+}
+
+impl Watch {
+    pub fn new(before: Foreground, has_focus: bool) -> Self {
+        Self {
+            had_focus: has_focus,
+            before,
+            requests_left: FOCUS_REQUESTS,
+        }
+    }
+
+    pub fn look(&mut self, now: Foreground) -> Next {
+        match now {
+            Foreground::Gone => Next::Stop,
+            Foreground::Nobody => Next::Wait,
+            Foreground::This => {
+                self.had_focus = true;
+                Next::Wait
+            }
+            Foreground::Other(_) if self.had_focus || now != self.before => Next::Close,
+            Foreground::Other(_) if self.requests_left == 0 => Next::Wait,
+            Foreground::Other(_) => {
+                self.requests_left -= 1;
+                Next::AskForFocus
+            }
+        }
+    }
+}
+
+/// Tells when a popup loses the focus, where the system only says it as it happens. One that never had it cannot lose it.
 #[derive(Default)]
 pub struct Focus {
     had: bool,
@@ -359,6 +412,10 @@ mod tests {
         fn show_in_front(&self, _: isize) -> Result<bool, OsError> {
             unreachable!("only the screen shows windows")
         }
+
+        fn foreground(&self, _: isize) -> Foreground {
+            unreachable!("only the screen looks at windows")
+        }
     }
 
     impl Translator for Fakes {
@@ -426,6 +483,7 @@ mod tests {
             content: Content,
             monitor: Option<CursorMonitor>,
             on_close: impl FnOnce() + 'static,
+            is_wanted: impl Fn() -> bool,
         ) -> Result<u32, String> {
             if self.cannot_open {
                 return Err("no window".to_owned());
@@ -433,7 +491,6 @@ mod tests {
             assert_eq!(monitor, Some(MONITOR));
             self.opened.borrow_mut().push(Some(Box::new(on_close)));
             let popup = self.opened.borrow().len() as u32;
-            self.log.add(format!("open {popup}: {content:?}"));
             // As with a real window, other presses can arrive before it is there.
             let mut opened = false;
             std::future::poll_fn(|_| match std::mem::replace(&mut opened, true) {
@@ -441,6 +498,9 @@ mod tests {
                 false => Poll::Pending,
             })
             .await;
+            if is_wanted() {
+                self.log.add(format!("open {popup}: {content:?}"));
+            }
             Ok(popup)
         }
 
@@ -735,8 +795,12 @@ mod tests {
         ui.press();
         ui.start_job(0).join().unwrap();
         ui.poll();
-        assert_eq!(ui.log.take(), ["capture", "open 1: Loading"]);
-        assert_eq!(ui.press(), ["close 1"]);
+        assert_eq!(ui.log.take(), ["capture"]);
+        assert_eq!(
+            ui.press(),
+            ["close 1"],
+            "it never shows, or the next capture could copy from it"
+        );
         assert_eq!(ui.waiting_jobs(), 1, "only the second capture");
     }
 
@@ -804,10 +868,75 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_focus_is_asked_for_again_until_it_is_given_but_not_forever() {
+    fn what_needs_a_moment_is_tried_again_but_not_forever() {
         assert_eq!(attempts(&[true]), (true, 1));
         assert_eq!(attempts(&[false, true]), (true, 2));
         assert_eq!(attempts(&[false, false, false]), (false, 3));
+    }
+
+    const APPLICATION: Foreground = Foreground::Other(1);
+    const ANOTHER: Foreground = Foreground::Other(2);
+
+    #[test]
+    fn a_popup_closes_once_another_window_has_the_focus_it_had() {
+        for other in [APPLICATION, ANOTHER] {
+            let mut watch = Watch::new(APPLICATION, true);
+            assert_eq!(watch.look(Foreground::This), Next::Wait);
+            assert_eq!(watch.look(other), Next::Close);
+            // It can lose it before the first look.
+            assert_eq!(Watch::new(APPLICATION, true).look(other), Next::Close);
+        }
+    }
+
+    #[test]
+    fn a_popup_without_the_focus_asks_for_it_while_the_user_stays_where_they_were() {
+        let mut watch = Watch::new(APPLICATION, false);
+        assert_eq!(watch.look(APPLICATION), Next::AskForFocus);
+        assert_eq!(watch.look(APPLICATION), Next::AskForFocus);
+        assert_eq!(watch.look(ANOTHER), Next::Close);
+
+        // Once it has it, it never takes it back.
+        let mut watch = Watch::new(APPLICATION, false);
+        assert_eq!(watch.look(APPLICATION), Next::AskForFocus);
+        assert_eq!(watch.look(Foreground::This), Next::Wait);
+        assert_eq!(watch.look(APPLICATION), Next::Close);
+    }
+
+    #[test]
+    fn a_popup_that_never_gets_the_focus_stops_asking_and_still_closes() {
+        let mut watch = Watch::new(APPLICATION, false);
+        for _ in 0..FOCUS_REQUESTS {
+            assert_eq!(watch.look(APPLICATION), Next::AskForFocus);
+        }
+        assert_eq!(watch.look(APPLICATION), Next::Wait);
+        assert_eq!(watch.look(APPLICATION), Next::Wait);
+        assert_eq!(watch.look(ANOTHER), Next::Close);
+    }
+
+    #[test]
+    fn a_moment_without_any_focus_changes_nothing() {
+        let mut watch = Watch::new(APPLICATION, true);
+        assert_eq!(watch.look(Foreground::Nobody), Next::Wait);
+        assert_eq!(watch.look(Foreground::This), Next::Wait);
+        assert_eq!(watch.look(Foreground::Nobody), Next::Wait);
+        assert_eq!(watch.look(APPLICATION), Next::Close);
+
+        let mut watch = Watch::new(APPLICATION, false);
+        assert_eq!(watch.look(Foreground::Nobody), Next::Wait);
+        assert_eq!(watch.look(APPLICATION), Next::AskForFocus);
+
+        // The user got there after the popup.
+        let mut watch = Watch::new(Foreground::Nobody, false);
+        assert_eq!(watch.look(Foreground::Nobody), Next::Wait);
+        assert_eq!(watch.look(APPLICATION), Next::Close);
+    }
+
+    #[test]
+    fn nothing_is_left_to_do_for_a_popup_that_is_gone() {
+        for has_focus in [true, false] {
+            let mut watch = Watch::new(APPLICATION, has_focus);
+            assert_eq!(watch.look(Foreground::Gone), Next::Stop);
+        }
     }
 
     #[test]

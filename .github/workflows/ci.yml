@@ -52,7 +52,7 @@ jobs:
           # A failing test must not throw away the compiled dependencies.
           cache-on-failure: true
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
 
   windows:
     if: >-
@@ -189,6 +189,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # One test at a time: the platform tests share the desktop's clipboard, focus and keyboard.
-      # They run even if clippy fails, so one run reports both.
-      - run: cargo test --workspace --locked -- --test-threads=1
+      # They run even if clippy fails, and go on after a failure, so one run reports everything.
+      - run: cargo test --workspace --locked --no-fail-fast -- --test-threads=1
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

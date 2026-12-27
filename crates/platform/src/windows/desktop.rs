@@ -12,13 +12,13 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
-    USER_DEFAULT_SCREEN_DPI,
+    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowPos, USER_DEFAULT_SCREEN_DPI,
 };
 
 use super::{Windows, last_error};
-use crate::{CursorMonitor, Desktop, OsError, PhysicalPoint, PhysicalRect};
+use crate::{CursorMonitor, Desktop, Foreground, OsError, PhysicalPoint, PhysicalRect};
 
 impl Desktop for Windows {
     fn cursor_monitor(&self) -> Result<CursorMonitor, OsError> {
@@ -69,6 +69,10 @@ impl Desktop for Windows {
 
     fn show_in_front(&self, window: isize) -> Result<bool, OsError> {
         let window = window as HWND;
+        // SAFETY: it takes nothing.
+        let before = unsafe { GetForegroundWindow() };
+        // It gets the focus only afterwards: showing it runs its procedure, which can draw, and the
+        // user may go elsewhere meanwhile.
         // SAFETY: Windows checks the handle and fails if it is not a window.
         let shown = unsafe {
             SetWindowPos(
@@ -78,20 +82,57 @@ impl Desktop for Windows {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
             )
         };
         if shown == 0 {
             return Err(last_error("SetWindowPos"));
         }
+        if focus_moved(window, before) {
+            return Ok(false);
+        }
         if take_focus(window) {
             return Ok(true);
+        }
+        if focus_moved(window, before) {
+            return Ok(false);
         }
         // Windows lets a process take the foreground once it has sent the last input.
         // SAFETY: a zeroed input is a mouse event without movement, and the size describes it.
         unsafe { SendInput(1, &INPUT::default(), size_of::<INPUT>() as i32) };
         Ok(take_focus(window))
     }
+
+    fn foreground(&self, window: isize) -> Foreground {
+        let window = window as HWND;
+        let mut process = 0;
+        // SAFETY: Windows checks the handle and gives no thread if it is not a window. The number
+        // is a local, and the last call takes nothing.
+        let (thread, now) = unsafe {
+            (
+                GetWindowThreadProcessId(window, &mut process),
+                GetForegroundWindow(),
+            )
+        };
+        // Windows can give the handle to a window of another program later.
+        if thread == 0 || process != std::process::id() {
+            Foreground::Gone
+        } else if now.is_null() {
+            Foreground::Nobody
+        } else if now == window {
+            Foreground::This
+        } else {
+            Foreground::Other(now as isize)
+        }
+    }
+}
+
+/// Whether the focus went from the window `before` to another one than this. While it moves there is
+/// none, so that counts as well.
+fn focus_moved(window: HWND, before: HWND) -> bool {
+    // SAFETY: it takes nothing.
+    let now = unsafe { GetForegroundWindow() };
+    now != before && now != window
 }
 
 fn take_focus(window: HWND) -> bool {
