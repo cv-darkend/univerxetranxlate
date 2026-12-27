@@ -1,7 +1,11 @@
 //! univerxetranxlate: translate the selected text in a popup.
 
+mod app;
 mod cli;
+mod direction;
 mod popup;
+mod screen;
+mod session;
 
 use std::process::ExitCode;
 
@@ -18,18 +22,24 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Ok(cli::Command::Run) => {
-            eprintln!("error: the Ctrl+Q hotkey and translation are not implemented yet");
-            if let Err(unsupported) = univerxetranxlate_platform::ensure_supported() {
-                eprintln!("note: {unsupported}");
+        Ok(cli::Command::Run { to }) => match app::run(to) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                report_failure(&error);
+                ExitCode::FAILURE
             }
-            eprintln!("Run 'univerxetranxlate --demo' to see the popup.");
-            ExitCode::FAILURE
-        }
+        },
         Err(error) => {
             eprintln!("error: {error}");
             eprintln!("Run 'univerxetranxlate --help' for the options.");
             ExitCode::from(2)
         }
     }
+}
+
+/// Says why the program cannot start, on the console and in a window: started from Explorer, the
+/// console closes with the program.
+fn report_failure(error: &str) {
+    eprintln!("error: {error}");
+    univerxetranxlate_platform::show_error("univerxetranxlate could not start", error);
 }

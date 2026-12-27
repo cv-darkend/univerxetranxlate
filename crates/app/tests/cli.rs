@@ -19,9 +19,9 @@ fn stderr(output: &Output) -> &str {
 
 #[test]
 fn help_goes_to_stdout_and_succeeds() {
-    for flag in ["--help", "-h"] {
-        let output = run(&[flag]);
-        assert_eq!(output.status.code(), Some(0), "{flag}");
+    for args in [&["--help"][..], &["-h"], &["--to", "en", "--help"]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
         assert_eq!(
             stdout(&output),
             "\
@@ -29,11 +29,16 @@ univerxetranxlate: translate the selected text in a popup
 
 Usage: univerxetranxlate [OPTIONS]
 
-Options:
-      --demo  Open the popup with fixed sample texts (no network, no hotkey)
-  -h, --help  Print this help
+Without --demo it keeps running: select text in any application and press
+Ctrl+Q. To quit, press Ctrl+C in its console or close the console.
+Only Windows is supported for now; other systems can only run --demo.
 
-This is an early spike: the Ctrl+Q hotkey and translation do not work yet.
+Options:
+      --to <CODE>  Language to translate into, such as en or zh-CN [default: es]
+      --demo       Open the popup with fixed sample texts (no network, no hotkey)
+  -h, --help       Print this help
+
+The selected text is sent to MyMemory (https://mymemory.translated.net).
 "
         );
         assert_eq!(stderr(&output), "");
@@ -52,26 +57,61 @@ fn an_unknown_argument_fails_with_a_clear_error() {
 }
 
 #[test]
-fn running_without_arguments_says_the_hotkey_is_missing() {
-    let output = run(&[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stdout(&output), "");
-    let platform_note = if cfg!(windows) {
-        String::new()
-    } else {
-        format!(
-            "note: {} is not supported yet; only Windows is\n",
-            std::env::consts::OS
-        )
-    };
-    assert_eq!(
-        stderr(&output),
-        format!(
-            "error: the Ctrl+Q hotkey and translation are not implemented yet\n\
-             {platform_note}\
-             Run 'univerxetranxlate --demo' to see the popup.\n"
-        )
-    );
+fn a_wrong_target_language_fails_with_a_clear_error() {
+    for (args, error) in [
+        (
+            &["--to"][..],
+            "--to needs a language code, such as \"es\" or \"zh-CN\"",
+        ),
+        (
+            &["--to", "--demo"],
+            "--to needs a language code, such as \"es\" or \"zh-CN\"",
+        ),
+        (
+            &["--to", "spanish!"],
+            "--to: 'spanish!' is not a language code; use one like \"es\" or \"zh-CN\"",
+        ),
+        (
+            &["--to="],
+            "--to: '' is not a language code; use one like \"es\" or \"zh-CN\"",
+        ),
+        (
+            &["--to", "en", "--demo"],
+            "--to cannot be used with --demo, whose texts are fixed",
+        ),
+        (
+            &["--demo", "--to=en"],
+            "--to cannot be used with --demo, whose texts are fixed",
+        ),
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout(&output), "", "{args:?}");
+        assert_eq!(
+            stderr(&output),
+            format!("error: {error}\nRun 'univerxetranxlate --help' for the options.\n"),
+            "{args:?}"
+        );
+    }
+}
+
+/// On Windows it registers the hotkey and keeps running: see `tests/windows.rs`.
+#[cfg(not(windows))]
+#[test]
+fn an_unsupported_system_says_so() {
+    for args in [&[][..], &["--to", "en"]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout(&output), "", "{args:?}");
+        assert_eq!(
+            stderr(&output),
+            format!(
+                "error: {} is not supported yet; only Windows is. Here only --demo works.\n",
+                std::env::consts::OS
+            ),
+            "{args:?}"
+        );
+    }
 }
 
 /// GPUI would otherwise keep running with an invisible window.
