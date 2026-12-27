@@ -5,10 +5,12 @@ use std::time::Duration;
 
 use gpui::{AppContext, AsyncApp, Task, Window, WindowHandle, px, size};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use univerxetranxlate_platform::{CursorMonitor, Foreground, OsError, PhysicalRect, Platform};
+use univerxetranxlate_platform::{CursorMonitor, Foreground, Platform};
 
 use crate::popup::{self, Copier, Popup};
-use crate::session::{Content, Next, Screen, Watch, copy_translation, popup_rect, try_until};
+use crate::session::{
+    Content, Next, Screen, Watch, copy_translation, popup_rect, show_at, try_until,
+};
 
 #[derive(Clone)]
 pub struct GpuiScreen {
@@ -74,14 +76,15 @@ impl Screen for GpuiScreen {
             .map(|handle| (handle, self.platform.foreground(handle)));
         let focused = popup.handle.zip(monitor).and_then(|(handle, monitor)| {
             let rect = popup_rect(&monitor, popup::WIDTH, popup::HEIGHT);
-            self.show_at(handle, rect).ok()
+            show_at(&*self.platform, handle, rect).ok()
         });
         if focused.is_none() {
-            // GPUI shows it in the middle of the main monitor. An error means that it is closed.
+            // GPUI shows it in the middle of the main monitor, later, and does not say whether it
+            // gets the focus. An error means that it is closed.
             let _ = window.update(&mut cx, |_, window, _| window.activate_window());
         }
         if let Some((handle, before)) = before {
-            self.watch(window, handle, Watch::new(before, focused == Some(true)));
+            self.watch(window, handle, Watch::new(before, focused));
         }
         Ok(popup)
     }
@@ -107,18 +110,6 @@ impl Screen for GpuiScreen {
 }
 
 impl GpuiScreen {
-    /// Places and shows a window without GPUI, which puts borderless windows a bit off and can
-    /// scale them twice. The window's procedure runs meanwhile, so nothing of GPUI may be borrowed.
-    ///
-    /// Tells whether it got the focus.
-    fn show_at(&self, handle: isize, rect: PhysicalRect) -> Result<bool, OsError> {
-        self.platform.set_window_rect(handle, rect)?;
-        let focused = self.platform.show_in_front(handle)?;
-        // A window that was hidden may only now take the scale of its monitor, and resize itself.
-        self.platform.set_window_rect(handle, rect)?;
-        Ok(focused)
-    }
-
     /// Closes the popup once the user goes elsewhere. It asks the system, because GPUI's events
     /// tell about the activation inside this program, and can miss a focus that is lost at once.
     fn watch(&self, window: WindowHandle<Popup>, handle: isize, mut watch: Watch) {

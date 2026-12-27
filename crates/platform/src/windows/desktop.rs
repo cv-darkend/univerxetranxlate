@@ -69,8 +69,7 @@ impl Desktop for Windows {
 
     fn show_in_front(&self, window: isize) -> Result<bool, OsError> {
         let window = window as HWND;
-        // SAFETY: it takes nothing.
-        let before = unsafe { GetForegroundWindow() };
+        let mut before = Before::now();
         // It gets the focus only afterwards: showing it runs its procedure, which can draw, and the
         // user may go elsewhere meanwhile.
         // SAFETY: Windows checks the handle and fails if it is not a window.
@@ -88,13 +87,13 @@ impl Desktop for Windows {
         if shown == 0 {
             return Err(last_error("SetWindowPos"));
         }
-        if focus_moved(window, before) {
+        if before.is_left(Before::now().0, window) {
             return Ok(false);
         }
         if take_focus(window) {
             return Ok(true);
         }
-        if focus_moved(window, before) {
+        if before.is_left(Before::now().0, window) {
             return Ok(false);
         }
         // Windows lets a process take the foreground once it has sent the last input.
@@ -127,12 +126,24 @@ impl Desktop for Windows {
     }
 }
 
-/// Whether the focus went from the window `before` to another one than this. While it moves there is
-/// none, so that counts as well.
-fn focus_moved(window: HWND, before: HWND) -> bool {
-    // SAFETY: it takes nothing.
-    let now = unsafe { GetForegroundWindow() };
-    now != before && now != window
+/// Where the focus was before a window shows, to notice when the user goes elsewhere meanwhile.
+struct Before(HWND);
+
+impl Before {
+    fn now() -> Self {
+        // SAFETY: it takes nothing.
+        Self(unsafe { GetForegroundWindow() })
+    }
+
+    /// Whether the focus `now` is neither there nor on the new `window`. While it moves there is
+    /// none, so that counts as well. If there was none before, the first window that gets it is
+    /// where the user was.
+    fn is_left(&mut self, now: HWND, window: HWND) -> bool {
+        if self.0.is_null() && now != window {
+            self.0 = now;
+        }
+        now != self.0 && now != window
+    }
 }
 
 fn take_focus(window: HWND) -> bool {
@@ -198,5 +209,31 @@ impl Drop for PhysicalPixels {
     fn drop(&mut self) {
         // SAFETY: the value came from the same function on this thread.
         unsafe { SetThreadDpiAwarenessContext(self.previous) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_user_is_elsewhere_only_in_a_third_window_or_while_the_focus_moves() {
+        let [window, application, another] = [1, 2, 3].map(|handle: isize| handle as HWND);
+        let is_left = |before, now| Before(before).is_left(now, window);
+        assert!(!is_left(application, application));
+        assert!(!is_left(application, window));
+        assert!(is_left(application, another));
+        assert!(is_left(application, null_mut()));
+    }
+
+    #[test]
+    fn without_a_focus_the_first_window_that_gets_it_is_where_the_user_was() {
+        let [window, application, another] = [1, 2, 3].map(|handle: isize| handle as HWND);
+        let mut before = Before(null_mut());
+        assert!(!before.is_left(null_mut(), window));
+        assert!(!before.is_left(window, window));
+        assert!(!before.is_left(application, window));
+        assert!(!before.is_left(application, window));
+        assert!(before.is_left(another, window));
     }
 }

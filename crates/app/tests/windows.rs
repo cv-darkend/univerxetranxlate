@@ -198,21 +198,24 @@ fn an_owned_hotkey_is_reported_on_stderr_and_in_a_window() {
         .register_hotkey(Box::new(|| {}))
         .expect("nobody else has the hotkey here");
     let mut program = Program::start();
-    let mut window = null_mut();
-    wait_until("the error window", || {
-        let title = w!("univerxetranxlate could not start");
-        // SAFETY: the title is a constant that ends in zero, and the class may be null.
-        window = unsafe { FindWindowW(null(), title) };
-        !window.is_null()
-    });
     // Windows gives this identifier to the text of a message box.
     const TEXT: i32 = 0xFFFF;
+    let (mut window, mut text) = (null_mut(), null_mut());
+    wait_until("the error window with its text", || {
+        let title = w!("univerxetranxlate could not start");
+        // It has its title before its controls, and it only shows once it is complete.
+        // SAFETY: the title is a constant that ends in zero, and the class may be null. Windows
+        // checks the handles, null included.
+        unsafe {
+            window = FindWindowW(null(), title);
+            text = GetDlgItem(window, TEXT);
+            IsWindowVisible(window) != 0 && !text.is_null()
+        }
+    });
     let mut shown = [0u16; 512];
-    // SAFETY: the buffer is as long as stated, and Windows checks the handles.
-    let length = unsafe {
-        let text = GetDlgItem(window, TEXT);
-        SendMessageW(text, WM_GETTEXT, shown.len(), shown.as_mut_ptr() as isize)
-    };
+    // SAFETY: the buffer is as long as stated, and Windows checks the handle.
+    let length =
+        unsafe { SendMessageW(text, WM_GETTEXT, shown.len(), shown.as_mut_ptr() as isize) };
     assert_eq!(String::from_utf16_lossy(&shown[..length as usize]), ERROR);
     assert!(program.is_running(), "it waits until the user has read it");
 
@@ -360,14 +363,21 @@ fn each_press_opens_a_popup_with_the_focus_until_esc_or_another_window_closes_it
     };
 
     let window = open();
-    let mut rect = RECT::default();
-    // SAFETY: the rectangle is a local, and Windows checks the handle.
-    let style = unsafe {
-        assert_ne!(GetWindowRect(window, &mut rect), 0);
-        GetWindowLongW(window, GWL_EXSTYLE).cast_unsigned()
-    };
+    // SAFETY: Windows checks the handle.
+    let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) }.cast_unsigned();
     assert_ne!(style & WS_EX_TOPMOST, 0, "always on top");
     let monitor = native().unwrap().cursor_monitor().unwrap();
+    let size = (
+        (460.0 * monitor.scale).round() as i32,
+        (260.0 * monitor.scale).round() as i32,
+    );
+    let mut rect = RECT::default();
+    // It is corrected once more after it shows, if its monitor has another scale.
+    wait_until("the size of the popup", || {
+        // SAFETY: the rectangle is a local, and Windows checks the handle.
+        assert_ne!(unsafe { GetWindowRect(window, &mut rect) }, 0);
+        (rect.right - rect.left, rect.bottom - rect.top) == size
+    });
     let area = monitor.work_area;
     let place = (rect.left, rect.top, rect.right, rect.bottom);
     assert!(
@@ -377,13 +387,7 @@ fn each_press_opens_a_popup_with_the_focus_until_esc_or_another_window_closes_it
             && rect.bottom <= area.y + area.height,
         "{place:?} is outside {monitor:?}"
     );
-    assert_eq!(
-        (rect.right - rect.left, rect.bottom - rect.top),
-        (
-            (460.0 * monitor.scale).round() as i32,
-            (260.0 * monitor.scale).round() as i32
-        )
-    );
+    look_at_it();
     tap(&[VK_ESCAPE]);
     wait_until("Esc closes the popup", || popup().is_none());
 
