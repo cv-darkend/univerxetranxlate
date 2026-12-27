@@ -5,6 +5,7 @@
 #![cfg(windows)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+use std::cell::Cell;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::ptr::{null, null_mut};
@@ -16,17 +17,22 @@ use univerxetranxlate_platform::native;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY,
-    VK_CONTROL, VK_ESCAPE, VK_Q,
+    VK_C, VK_CONTROL, VK_ESCAPE, VK_Q,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, FindWindowW, GWL_EXSTYLE, GetDlgItem,
     GetForegroundWindow, GetWindowLongW, GetWindowRect, IsWindowVisible, MSG, PM_REMOVE,
     PeekMessageW, PostMessageW, SendMessageW, SetForegroundWindow, TranslateMessage, WM_CLOSE,
-    WM_GETTEXT, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_GETTEXT, WM_KEYDOWN, WM_SETTEXT, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::w;
 
 static DESKTOP: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// How many times a window of this thread got the C of a Ctrl+C.
+    static COPIES: Cell<u32> = const { Cell::new(0) };
+}
 
 /// The program, ended even if the test fails.
 struct Program(Child);
@@ -63,6 +69,9 @@ fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
         // SAFETY: the message is a local that these calls fill in and read.
         unsafe {
             while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if message.message == WM_KEYDOWN && message.wParam == VK_C.into() {
+                    COPIES.set(COPIES.get() + 1);
+                }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -170,6 +179,18 @@ impl OtherApplication {
         Self(window)
     }
 
+    /// Selects text that is too long to translate, so a press sends nothing to the network.
+    fn select_long_text(&self) {
+        const EM_SETSEL: u32 = 0x00B1;
+        let text: Vec<u16> = "a".repeat(2001).encode_utf16().chain([0]).collect();
+        // SAFETY: the text ends in zero and outlives the call; the window is ours. From 0 to -1 is
+        // everything.
+        unsafe {
+            SendMessageW(self.0, WM_SETTEXT, 0, text.as_ptr() as isize);
+            SendMessageW(self.0, EM_SETSEL, 0, -1);
+        }
+    }
+
     fn take_focus(&self) {
         wait_until("the focus of the other application", || {
             // Windows lets a process take the foreground once it has sent the last input.
@@ -200,7 +221,7 @@ fn popup() -> Option<HWND> {
     }
 }
 
-/// Nothing is selected, so this needs no network.
+/// Nothing is selected, or too much, so this needs no network.
 #[test]
 fn each_press_opens_a_popup_with_the_focus_until_esc_or_another_window_closes_it() {
     if std::env::var_os("WINEHOMEDIR").is_some() {
@@ -220,14 +241,18 @@ fn each_press_opens_a_popup_with_the_focus_until_esc_or_another_window_closes_it
     );
     let other = OtherApplication::new();
 
-    let open = || {
-        other.take_focus();
+    let press = |previous: Option<HWND>| {
         tap(&[VK_CONTROL, VK_Q]);
-        wait_until("a popup with the focus", || {
+        wait_until("a new popup with the focus", || {
             // SAFETY: it takes nothing.
-            popup().is_some_and(|window| window == unsafe { GetForegroundWindow() })
+            let focused = unsafe { GetForegroundWindow() };
+            popup().is_some_and(|window| window == focused && Some(window) != previous)
         });
         popup().unwrap()
+    };
+    let open = || {
+        other.take_focus();
+        press(None)
     };
 
     let window = open();
@@ -262,6 +287,11 @@ fn each_press_opens_a_popup_with_the_focus_until_esc_or_another_window_closes_it
     other.take_focus();
     wait_until("losing the focus closes the popup", || popup().is_none());
 
-    open();
+    // The focus has to go back to the application by itself, before the next capture.
+    let previous = open();
+    other.select_long_text();
+    let copies = COPIES.get();
+    press(Some(previous));
+    assert_eq!(COPIES.get(), copies + 1, "the application gets the Ctrl+C");
     assert!(program.is_running(), "closing a popup must not end it");
 }

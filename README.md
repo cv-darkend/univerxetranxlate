@@ -19,10 +19,15 @@ open.
 1. Select text in any application and press `Ctrl+Q`.
 2. A popup next to the cursor shows the translation, or why there is none. **Copy** puts the
    translation on the clipboard.
-3. Press Esc or click anywhere else to close the popup.
+3. Press Esc or click anywhere else to close the popup. Windows can refuse to give it the focus, for
+   example over a program that runs as administrator; then close it with its button, or click on it
+   first.
 
-To quit, press Ctrl+C in the console or close it. If another program already uses `Ctrl+Q`, the
-program says so in a window and ends.
+To quit, press Ctrl+C in the console or close it. A Ctrl+C less than two seconds after a `Ctrl+Q`
+can be ignored, because the program may take it for its own; press it again.
+
+If another program already uses `Ctrl+Q`, the program says so in a window and ends. It also ends, and
+says where it failed, after an internal failure.
 
 The translation is into Spanish; `--to` changes that, and the source language is detected:
 
@@ -43,7 +48,8 @@ a log.
 ### Limits
 
 - MyMemory translates about 5000 characters a day without an account. Long text needs several
-  requests, one after another.
+  requests, one after another. Closing the popup or pressing `Ctrl+Q` again stops the ones that were
+  not sent yet.
 - To read the selection the program sends Ctrl+C to the application and then restores the
   clipboard. Text, images, copied files and the private formats of applications come back; metafiles
   and live links to an OLE object do not.

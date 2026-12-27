@@ -1,12 +1,12 @@
 //! What happens after each press of the hotkey, apart from GPUI and the operating system so that
 //! it is tested everywhere.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::fmt::Display;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use univerxetranxlate_core::placement::{self, Point, Rect, Size};
-use univerxetranxlate_core::request::{RequestId, Requests};
+use univerxetranxlate_core::request::Requests;
 use univerxetranxlate_core::translate::{Language, Translator};
 use univerxetranxlate_platform::{CursorMonitor, PhysicalRect, Platform};
 
@@ -27,7 +27,7 @@ pub enum Content {
 /// What the session needs from the user interface. Everything runs on the UI thread, except the
 /// work given to [`Screen::background`].
 pub trait Screen {
-    type Popup;
+    type Popup: Copy;
 
     /// Runs blocking work on another thread.
     fn background<R: Send + 'static>(
@@ -35,17 +35,21 @@ pub trait Screen {
         work: impl FnOnce() -> R + Send + 'static,
     ) -> impl Future<Output = R>;
 
-    /// Opens a popup with the focus, next to the cursor if its monitor is known.
+    /// Opens a popup with the focus, next to the cursor if its monitor is known. `on_close` runs
+    /// once it closes, whoever closes it.
     fn open(
         &self,
         content: Content,
         monitor: Option<CursorMonitor>,
+        on_close: impl FnOnce() + 'static,
     ) -> impl Future<Output = Result<Self::Popup, String>>;
 
     /// Replaces the content, unless the user has closed the popup.
-    fn show(&self, popup: &Self::Popup, content: Content);
+    fn show(&self, popup: Self::Popup, content: Content);
 
-    fn close(&self, popup: Self::Popup);
+    /// Closes a popup, unless the user did, and waits until it no longer has the focus. It gives
+    /// up after a moment.
+    fn close(&self, popup: Self::Popup) -> impl Future<Output = ()>;
 }
 
 /// The state of the running program. It lives on the UI thread.
@@ -54,9 +58,12 @@ pub struct Session<S: Screen> {
     platform: Arc<dyn Platform>,
     translator: Arc<dyn Translator>,
     target: Language,
-    requests: RefCell<Requests>,
-    /// The popup of the current request; the user may have closed it.
-    popup: RefCell<Option<S::Popup>>,
+    /// Also read by the background work, to stop when it is no longer wanted.
+    requests: Arc<Mutex<Requests>>,
+    /// Held during a capture. The next one checks that it is still wanted once it has its turn.
+    captures: Arc<Mutex<()>>,
+    /// The last popup; the user may have closed it.
+    popup: Cell<Option<S::Popup>>,
 }
 
 impl<S: Screen> Session<S> {
@@ -71,8 +78,9 @@ impl<S: Screen> Session<S> {
             platform,
             translator,
             target,
-            requests: RefCell::default(),
-            popup: RefCell::default(),
+            requests: Arc::default(),
+            captures: Arc::default(),
+            popup: Cell::default(),
         }
     }
 
@@ -81,43 +89,67 @@ impl<S: Screen> Session<S> {
     ///
     /// It fails if the popup cannot open.
     pub async fn press(&self) -> Result<(), String> {
-        let request = self.requests.borrow_mut().begin();
-        // It goes before the capture, which copies from whatever application has the focus.
-        if let Some(previous) = self.popup.take() {
-            self.screen.close(previous);
+        let request = lock(&self.requests).begin();
+        let is_wanted = {
+            let requests = Arc::clone(&self.requests);
+            move || lock(&requests).is_current(request)
+        };
+        // The capture copies from whatever has the focus, which must not be the previous popup.
+        // Until that is gone it stays here, so that the presses that come meanwhile wait as well.
+        if let Some(previous) = self.popup.get() {
+            self.screen.close(previous).await;
+            if !is_wanted() {
+                return Ok(());
+            }
+            self.popup.set(None);
         }
+
         let platform = Arc::clone(&self.platform);
-        let (selection, monitor) = self
+        let captures = Arc::clone(&self.captures);
+        let still_wanted = is_wanted.clone();
+        let captured = self
             .screen
-            .background(move || (platform.selected_text(), platform.cursor_monitor().ok()))
+            .background(move || {
+                let _turn = lock(&captures);
+                still_wanted().then(|| (platform.selected_text(), platform.cursor_monitor().ok()))
+            })
             .await;
-        if !self.is_current(request) {
+        let Some((selection, monitor)) = captured.filter(|_| is_wanted()) else {
             return Ok(());
-        }
+        };
         let (content, text) = match selection {
             Ok(Some(text)) => (Content::Loading, Some(text)),
             Ok(None) => (message("No text was selected."), None),
             Err(error) => (message(error), None),
         };
-        let popup = self.screen.open(content, monitor).await?;
-        if !self.is_current(request) {
-            self.screen.close(popup);
+        let on_close = {
+            let requests = Arc::clone(&self.requests);
+            move || {
+                let mut requests = lock(&requests);
+                // A newer press may be what closed it.
+                if requests.is_current(request) {
+                    requests.cancel();
+                }
+            }
+        };
+        let popup = self.screen.open(content, monitor, on_close).await?;
+        if !is_wanted() {
+            self.screen.close(popup).await;
             return Ok(());
         }
-        self.popup.replace(Some(popup));
+        self.popup.set(Some(popup));
 
         let Some(text) = text else {
             return Ok(());
         };
         let translator = Arc::clone(&self.translator);
         let target = self.target.clone();
+        let still_wanted = is_wanted.clone();
         let answer = self
             .screen
-            .background(move || translator.translate(&text, &target))
+            .background(move || translator.translate_while_wanted(&text, &target, &still_wanted))
             .await;
-        if self.is_current(request)
-            && let Some(popup) = &*self.popup.borrow()
-        {
+        if is_wanted() {
             self.screen.show(
                 popup,
                 match answer {
@@ -128,10 +160,11 @@ impl<S: Screen> Session<S> {
         }
         Ok(())
     }
+}
 
-    fn is_current(&self, request: RequestId) -> bool {
-        self.requests.borrow().is_current(request)
-    }
+/// A panic elsewhere leaves nothing half done in what the session shares between threads.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Makes a sentence of an error, which can start in lower case and lack the final period.
@@ -148,6 +181,22 @@ fn message(error: impl Display) -> Content {
         sentence.push('.');
     }
     Content::Message(sentence)
+}
+
+/// Pauses and tries, up to `attempts` times, until `done` says that it is done. Tells whether it
+/// did.
+pub async fn try_until<P: Future<Output = ()>>(
+    attempts: u32,
+    pause: impl Fn() -> P,
+    mut done: impl FnMut() -> bool,
+) -> bool {
+    for _ in 0..attempts {
+        pause().await;
+        if done() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Tells when a popup loses the focus. One that never had it cannot lose it.
@@ -199,12 +248,14 @@ pub fn popup_rect(monitor: &CursorMonitor, width: f32, height: f32) -> PhysicalR
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::pin::Pin;
     use std::rc::Rc;
-    use std::sync::{Mutex, mpsc};
+    use std::sync::mpsc;
     use std::task::{Context, Poll, Waker};
     use std::thread::{self, ThreadId};
+    use std::time::Duration;
 
     use univerxetranxlate_core::translate::TranslateError;
     use univerxetranxlate_platform::{
@@ -244,6 +295,8 @@ mod tests {
         ui: ThreadId,
         selections: Mutex<VecDeque<Result<Option<String>, SelectionError>>>,
         answers: Mutex<VecDeque<Result<String, TranslateError>>>,
+        /// Makes the next capture last until something arrives.
+        slow_capture: Mutex<Option<mpsc::Receiver<()>>>,
     }
 
     impl Fakes {
@@ -265,6 +318,10 @@ mod tests {
     impl SelectionSource for Fakes {
         fn selected_text(&self) -> Result<Option<String>, SelectionError> {
             self.work("capture".to_owned());
+            let slow = self.slow_capture.lock().unwrap().take();
+            if let Some(end) = slow {
+                end.recv().unwrap();
+            }
             self.selections.lock().unwrap().pop_front().unwrap()
         }
     }
@@ -284,13 +341,23 @@ mod tests {
     }
 
     impl Translator for Fakes {
-        fn translate(&self, text: &str, target: &Language) -> Result<String, TranslateError> {
+        fn translate_while_wanted(
+            &self,
+            text: &str,
+            target: &Language,
+            is_wanted: &dyn Fn() -> bool,
+        ) -> Result<String, TranslateError> {
+            if !is_wanted() {
+                self.work("translate nothing".to_owned());
+                return Err(TranslateError::Cancelled);
+            }
             self.work(format!("translate {text} into {target}"));
             self.answers.lock().unwrap().pop_front().unwrap()
         }
     }
 
     type Job = Box<dyn FnOnce() + Send>;
+    type OnClose = Box<dyn FnOnce()>;
     type Press = Pin<Box<dyn Future<Output = Result<(), String>>>>;
 
     /// Popups are numbers. Background work waits until the test runs it, in any order.
@@ -298,8 +365,21 @@ mod tests {
     struct FakeScreen {
         log: Log,
         jobs: RefCell<VecDeque<Job>>,
-        opened: RefCell<u32>,
+        /// What runs when each popup closes.
+        opened: RefCell<Vec<Option<OnClose>>>,
         cannot_open: bool,
+        /// Closing a popup lasts while this is set.
+        slow_to_close: Cell<bool>,
+    }
+
+    impl FakeScreen {
+        /// What happens when a popup closes, by the program or by the user.
+        fn closed(&self, popup: u32) {
+            let on_close = self.opened.borrow_mut()[popup as usize - 1].take();
+            if let Some(on_close) = on_close {
+                on_close();
+            }
+        }
     }
 
     impl Screen for FakeScreen {
@@ -324,13 +404,14 @@ mod tests {
             &self,
             content: Content,
             monitor: Option<CursorMonitor>,
+            on_close: impl FnOnce() + 'static,
         ) -> Result<u32, String> {
             if self.cannot_open {
                 return Err("no window".to_owned());
             }
             assert_eq!(monitor, Some(MONITOR));
-            *self.opened.borrow_mut() += 1;
-            let popup = *self.opened.borrow();
+            self.opened.borrow_mut().push(Some(Box::new(on_close)));
+            let popup = self.opened.borrow().len() as u32;
             self.log.add(format!("open {popup}: {content:?}"));
             // As with a real window, other presses can arrive before it is there.
             let mut opened = false;
@@ -342,18 +423,25 @@ mod tests {
             Ok(popup)
         }
 
-        fn show(&self, popup: &u32, content: Content) {
+        fn show(&self, popup: u32, content: Content) {
             self.log.add(format!("show {popup}: {content:?}"));
         }
 
-        fn close(&self, popup: u32) {
+        async fn close(&self, popup: u32) {
             self.log.add(format!("close {popup}"));
+            self.closed(popup);
+            std::future::poll_fn(|_| match self.slow_to_close.get() {
+                true => Poll::Pending,
+                false => Poll::Ready(()),
+            })
+            .await;
         }
     }
 
     /// The UI thread: polls the presses that are under way.
     struct Ui {
         session: Rc<Session<FakeScreen>>,
+        fakes: Arc<Fakes>,
         presses: Vec<Press>,
         log: Log,
     }
@@ -387,10 +475,12 @@ mod tests {
                         .map(|answer| answer.map(str::to_owned))
                         .collect(),
                 ),
+                slow_capture: Mutex::default(),
             });
             let target = "en".parse().unwrap();
             Self {
-                session: Rc::new(Session::new(screen, fakes.clone(), fakes, target)),
+                session: Rc::new(Session::new(screen, fakes.clone(), fakes.clone(), target)),
+                fakes,
                 presses: Vec::new(),
                 log,
             }
@@ -407,9 +497,14 @@ mod tests {
 
         /// Runs one of the waiting jobs on another thread and lets the UI react.
         fn run_job(&mut self, index: usize) -> Vec<String> {
-            let job = self.session.screen.jobs.borrow_mut().remove(index);
-            thread::spawn(job.expect("a waiting job")).join().unwrap();
+            self.start_job(index).join().unwrap();
             self.settle()
+        }
+
+        /// Runs one of the waiting jobs on another thread, without the UI noticing its end.
+        fn start_job(&mut self, index: usize) -> thread::JoinHandle<()> {
+            let job = self.session.screen.jobs.borrow_mut().remove(index);
+            thread::spawn(job.expect("a waiting job"))
         }
 
         fn poll(&mut self) {
@@ -492,18 +587,70 @@ mod tests {
     fn a_new_press_replaces_the_popup_and_a_late_answer_is_dropped() {
         let mut ui = Ui::new(
             [Ok(Some("uno")), Ok(Some("dos"))],
-            [Ok("two"), Ok("one, late")],
+            [Ok("one, late"), Ok("two")],
         );
         ui.press();
         ui.run_job(0);
-        // The first translation (job 0) keeps waiting from here.
-        assert_eq!(ui.press(), ["close 1"]);
-        assert_eq!(ui.run_job(1), ["capture", "open 2: Loading"]);
+        // The first answer is there, but the UI only sees it after the second press.
+        ui.start_job(0).join().unwrap();
+        assert_eq!(ui.press(), ["translate uno into en", "close 1"]);
+        assert_eq!(ui.run_job(0), ["capture", "open 2: Loading"]);
         assert_eq!(
-            ui.run_job(1),
+            ui.run_job(0),
             ["translate dos into en", "show 2: Translation(\"two\")"]
         );
-        assert_eq!(ui.run_job(0), ["translate uno into en"]);
+        assert!(ui.presses.is_empty());
+    }
+
+    #[test]
+    fn a_new_press_stops_the_translation_of_the_older_one() {
+        let mut ui = Ui::new([Ok(Some("uno")), Ok(Some("dos"))], [Ok("two")]);
+        ui.press();
+        ui.run_job(0);
+        assert_eq!(ui.press(), ["close 1"]);
+        assert_eq!(ui.run_job(0), ["translate nothing"]);
+        assert_eq!(ui.run_job(0), ["capture", "open 2: Loading"]);
+        assert_eq!(
+            ui.run_job(0),
+            ["translate dos into en", "show 2: Translation(\"two\")"]
+        );
+        assert!(ui.presses.is_empty());
+    }
+
+    #[test]
+    fn closing_the_popup_stops_its_translation_and_the_next_press_works() {
+        let mut ui = Ui::new([Ok(Some("uno")), Ok(None)], []);
+        ui.press();
+        ui.run_job(0);
+        ui.session.screen.closed(1);
+        assert_eq!(ui.run_job(0), ["translate nothing"]);
+        assert!(ui.presses.is_empty());
+
+        // Its window can still be there for a moment.
+        assert_eq!(ui.press(), ["close 1"]);
+        assert_eq!(
+            ui.run_job(0),
+            ["capture", "open 2: Message(\"No text was selected.\")"]
+        );
+    }
+
+    #[test]
+    fn a_press_waits_until_the_older_popup_is_gone_before_it_captures() {
+        let mut ui = Ui::new([Ok(None), Ok(None)], []);
+        ui.press();
+        ui.run_job(0);
+        ui.session.screen.slow_to_close.set(true);
+        assert_eq!(ui.press(), ["close 1"]);
+        // One more press must not overtake the popup either.
+        assert_eq!(ui.press(), ["close 1"]);
+        assert_eq!(ui.waiting_jobs(), 0, "the popup would get the Ctrl+C");
+        ui.session.screen.slow_to_close.set(false);
+        assert_eq!(ui.settle(), [""; 0]);
+        assert_eq!(ui.waiting_jobs(), 1, "only the newest press captures");
+        assert_eq!(
+            ui.run_job(0),
+            ["capture", "open 2: Message(\"No text was selected.\")"]
+        );
         assert!(ui.presses.is_empty());
     }
 
@@ -511,8 +658,8 @@ mod tests {
     fn a_press_during_a_capture_keeps_the_older_popup_from_opening() {
         let mut ui = Ui::new([Ok(Some("uno")), Ok(None)], []);
         ui.press();
-        assert_eq!(ui.press(), [""; 0]);
-        assert_eq!(ui.run_job(0), ["capture"]);
+        ui.start_job(0).join().unwrap();
+        assert_eq!(ui.press(), ["capture"]);
         assert_eq!(
             ui.run_job(0),
             ["capture", "open 1: Message(\"No text was selected.\")"]
@@ -521,11 +668,50 @@ mod tests {
     }
 
     #[test]
+    fn a_press_that_was_replaced_before_its_capture_captures_nothing() {
+        let mut ui = Ui::new([Ok(None)], []);
+        ui.press();
+        ui.press();
+        ui.press();
+        assert_eq!(ui.run_job(0), [""; 0]);
+        assert_eq!(ui.run_job(0), [""; 0]);
+        assert_eq!(
+            ui.run_job(0),
+            ["capture", "open 1: Message(\"No text was selected.\")"]
+        );
+        assert!(ui.presses.is_empty());
+    }
+
+    #[test]
+    fn a_press_that_was_replaced_while_it_waited_for_a_slow_capture_captures_nothing() {
+        let mut ui = Ui::new([Ok(None), Ok(None)], []);
+        let (end, slow) = mpsc::channel();
+        ui.fakes.slow_capture.lock().unwrap().replace(slow);
+        ui.press();
+        let first = ui.start_job(0);
+        while ui.log.0.lock().unwrap().is_empty() {
+            thread::yield_now();
+        }
+        assert_eq!(ui.press(), ["capture"], "the first one");
+        let second = ui.start_job(0);
+        // Enough for the second one to get as far as it can.
+        thread::sleep(Duration::from_millis(50));
+        ui.press();
+        end.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        assert_eq!(ui.settle(), [""; 0], "not the second one");
+        assert_eq!(
+            ui.run_job(0),
+            ["capture", "open 1: Message(\"No text was selected.\")"]
+        );
+    }
+
+    #[test]
     fn a_popup_that_was_opening_during_a_press_closes_without_a_request() {
         let mut ui = Ui::new([Ok(Some("uno")), Ok(None)], []);
         ui.press();
-        let capture = ui.session.screen.jobs.borrow_mut().remove(0).unwrap();
-        thread::spawn(capture).join().unwrap();
+        ui.start_job(0).join().unwrap();
         ui.poll();
         assert_eq!(ui.log.take(), ["capture", "open 1: Loading"]);
         assert_eq!(ui.press(), ["close 1"]);
@@ -540,14 +726,43 @@ mod tests {
         };
         let mut ui = Ui::with_screen(screen, [Ok(Some("hola"))], []);
         ui.press();
-        let capture = ui.session.screen.jobs.borrow_mut().remove(0).unwrap();
-        thread::spawn(capture).join().unwrap();
+        ui.start_job(0).join().unwrap();
         let mut context = Context::from_waker(Waker::noop());
         assert_eq!(
             ui.presses[0].as_mut().poll(&mut context),
             Poll::Ready(Err("no window".to_owned()))
         );
         assert_eq!(ui.waiting_jobs(), 0);
+    }
+
+    /// Runs `try_until` with an answer for each attempt; returns its result and the attempts.
+    fn attempts(answers: &[bool]) -> (bool, usize) {
+        let (pauses, tried) = (Cell::new(0), Cell::new(0));
+        let pause = || {
+            pauses.set(pauses.get() + 1);
+            std::future::ready(())
+        };
+        let done = || {
+            tried.set(tried.get() + 1);
+            assert_eq!(
+                pauses.get(),
+                tried.get(),
+                "a pause goes before each attempt"
+            );
+            answers[tried.get() - 1]
+        };
+        let result = std::pin::pin!(try_until(3, pause, done));
+        match result.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => (result, tried.get()),
+            Poll::Pending => unreachable!("nothing makes it wait"),
+        }
+    }
+
+    #[test]
+    fn a_denied_focus_is_asked_for_again_until_it_is_given_but_not_forever() {
+        assert_eq!(attempts(&[true]), (true, 1));
+        assert_eq!(attempts(&[false, true]), (true, 2));
+        assert_eq!(attempts(&[false, false, false]), (false, 3));
     }
 
     #[test]

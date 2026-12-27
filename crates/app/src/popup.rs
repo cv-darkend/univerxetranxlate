@@ -67,7 +67,14 @@ pub struct Popup {
 }
 
 impl Popup {
-    pub fn new(content: Content, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `on_close` runs once the popup closes, for whatever reason.
+    pub fn new(
+        content: Content,
+        on_close: impl FnOnce() + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.on_release(|_, _| on_close()).detach();
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         cx.observe_window_activation(window, |popup, window, _| {
