@@ -134,9 +134,22 @@ pub(crate) fn capture<S: CaptureSystem>(
     system: &mut S,
     guard: &mut Option<Guard<S::Snapshot>>,
 ) -> Result<Option<String>, SelectionError> {
-    // A late copy of the previous capture must not pass for the user's content.
+    // A late copy of the previous capture must not pass for the user's content. And while another
+    // program has the clipboard locked, the application could not copy.
     if let Some(earlier) = guard {
-        let state = retry(system, READ_TIMEOUT, |_| true, |s| watch(s, earlier));
+        let state = retry(
+            system,
+            READ_TIMEOUT,
+            |_| true,
+            |s| {
+                let state = watch(s, earlier)?;
+                // The end is only seen once, so nothing may repeat this look after it.
+                if state == State::Clean {
+                    s.open()?;
+                }
+                Ok(state)
+            },
+        );
         if state.map_err(unreadable)? == State::Ended {
             *guard = None;
         }
@@ -170,14 +183,14 @@ pub(crate) fn capture<S: CaptureSystem>(
     }
 }
 
-/// Makes `content` what the user has copied, and ends the guard of the previous one.
+/// Makes `content` what the user has copied, and what the guard protects if there is one.
 pub(crate) fn copy<S: CaptureSystem>(
     system: &mut S,
     guard: &mut Option<Guard<S::Snapshot>>,
-    content: &S::Snapshot,
+    content: S::Snapshot,
 ) -> Result<(), CopyTextError> {
     let copied = retry(system, READ_TIMEOUT, is_busy, |s| {
-        let replaced = s.open()?.replace(content);
+        let replaced = s.open()?.replace(&content);
         match guard {
             // What a failure leaves there is not the user's.
             Some(guard) => guard.settle(s, replaced)?,
@@ -187,7 +200,9 @@ pub(crate) fn copy<S: CaptureSystem>(
     });
     match copied {
         Ok(()) => {
-            *guard = None;
+            if let Some(guard) = guard {
+                guard.adopt(content, guard.clean);
+            }
             Ok(())
         }
         Err(Fault::Busy) => Err(CopyTextError::ClipboardBusy),
@@ -231,7 +246,7 @@ impl<T> Guard<T> {
         }
     }
 
-    /// Another program copied this, and now it is what the user has.
+    /// Another program, or this one for the user, copied this, and now it is what the user has.
     fn adopt(&mut self, snapshot: T, sequence: u32) {
         self.snapshot = snapshot;
         self.clean = sequence;
@@ -807,6 +822,34 @@ mod tests {
     }
 
     #[test]
+    fn a_new_capture_sends_nothing_while_the_clipboard_is_locked() {
+        let mut system = copying_at(10);
+        let mut guard = None;
+        assert_eq!(capture(&mut system, &mut guard), selected());
+        system.locked = system.now..system.now + ms(700);
+        assert_eq!(
+            capture(&mut system, &mut guard),
+            Err(SelectionError::ClipboardBusy)
+        );
+        assert_eq!(system.count(SendCopy), 1);
+        assert!(guard.is_some());
+    }
+
+    #[test]
+    fn a_copy_by_hand_just_before_a_new_capture_is_kept_while_the_clipboard_is_busy() {
+        let mut system = copying_at(10);
+        let mut guard = None;
+        assert_eq!(capture(&mut system, &mut guard), selected());
+        // The press is seen once, as it is on Windows.
+        system.user_acts = system.now..system.now + ms(1);
+        system.locked = system.now..system.now + ms(100);
+        system.set(Content::Text("copied by hand"), APP);
+        assert_eq!(capture(&mut system, &mut guard), Ok(None));
+        system.let_the_guard_end(&mut guard);
+        assert_eq!(system.clipboard, Content::Text("copied by hand"));
+    }
+
+    #[test]
     fn a_copy_of_another_program_is_neither_the_selection_nor_replaced() {
         for (content, owner) in [
             (Content::Text(NEW), OTHER),
@@ -881,9 +924,44 @@ mod tests {
             }
             let ours = Content::Text(SELECTED);
             system.locked = system.now..system.now + ms(200);
-            assert_eq!(copy(&mut system, &mut guard, &ours), Ok(()));
-            assert!(guard.is_none());
+            assert_eq!(copy(&mut system, &mut guard, ours), Ok(()));
+            assert_eq!(guard.is_some(), guarded);
+            system.let_the_guard_end(&mut guard);
             assert_eq!(system.clipboard, ours);
+        }
+    }
+
+    #[test]
+    fn a_late_copy_is_undone_in_favor_of_a_copy_of_ours() {
+        let ours = Content::Text("translation");
+        for owner in [APP, NOBODY] {
+            let mut system = fake(&[
+                (10, Content::Text(SELECTED), owner),
+                (900, Content::Text(SELECTED), owner),
+            ]);
+            let mut guard = None;
+            assert_eq!(capture(&mut system, &mut guard), selected());
+            system.sleep(ms(300));
+            assert_eq!(copy(&mut system, &mut guard, ours), Ok(()));
+            system.let_the_guard_end(&mut guard);
+            assert!(system.elapsed() > ms(900));
+            assert_eq!(system.clipboard, ours);
+        }
+    }
+
+    #[test]
+    fn what_the_user_copies_after_a_copy_of_ours_is_kept() {
+        for owner in [APP, OTHER, NOBODY] {
+            let mut system = copying_at(10);
+            let mut guard = None;
+            assert_eq!(capture(&mut system, &mut guard), selected());
+            let ours = Content::Text("translation");
+            assert_eq!(copy(&mut system, &mut guard, ours), Ok(()));
+            // In the application only the user's keys tell the copy from a late one.
+            system.user_acts = at(700..720);
+            system.change_at(710, Content::Text(NEW), owner);
+            system.let_the_guard_end(&mut guard);
+            assert_eq!(system.clipboard, Content::Text(NEW));
         }
     }
 
@@ -896,14 +974,14 @@ mod tests {
         let start = system.now;
         system.locked = start..start + ms(700);
         assert_eq!(
-            copy(&mut system, &mut guard, &ours),
+            copy(&mut system, &mut guard, ours),
             Err(CopyTextError::ClipboardBusy)
         );
         assert!(system.now - start <= ms(500));
         system.failing_restores = 1;
         system.sleep(ms(210));
         assert_eq!(
-            copy(&mut system, &mut guard, &ours),
+            copy(&mut system, &mut guard, ours),
             Err(CopyTextError::Os(ERROR))
         );
         // The guard still protects what the user had.

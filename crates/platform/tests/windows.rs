@@ -522,6 +522,34 @@ fn a_text_that_this_program_copies_stays_even_if_it_is_the_selection() {
 }
 
 #[test]
+fn a_late_copy_does_not_replace_a_text_that_this_program_copied() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, true);
+    COPY_DELAY.store(900, Ordering::SeqCst);
+    assert_eq!(platform().selected_text(), Ok(None));
+    let before = sequence();
+    assert_eq!(platform().copy_text(NEW), Ok(()));
+    let ours = sequence();
+    assert_ne!(ours, before);
+    thread::sleep(Duration::from_millis(1_500));
+    assert_ne!(sequence(), ours, "the late copy did not come");
+    assert_clipboard_has(&text(NEW));
+}
+
+#[test]
+fn what_the_user_copies_after_this_program_stays() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, true);
+    assert_eq!(platform().selected_text(), Ok(Some(SELECTED.to_owned())));
+    assert_eq!(platform().copy_text(NEW), Ok(()));
+    drop(Held::new(&[VK_LCONTROL, VK_C]));
+    thread::sleep(Duration::from_millis(500));
+    assert_clipboard_has(&text(SELECTED));
+}
+
+#[test]
 fn a_text_copied_during_a_capture_waits_for_it_and_stays() {
     let _desktop = desktop();
     set_clipboard(&text(OLD));

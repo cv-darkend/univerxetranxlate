@@ -94,7 +94,7 @@ impl TextClipboard for Windows {
     fn copy_text(&self, text: &str) -> Result<(), CopyTextError> {
         let units = text.encode_utf16().chain([0]);
         let content = Snapshot(vec![(TEXT, units.flat_map(u16::to_le_bytes).collect())]);
-        copy(&mut Session, &mut lock(&GUARDED).guard, &content)
+        copy(&mut Session, &mut lock(&GUARDED).guard, content)
     }
 }
 

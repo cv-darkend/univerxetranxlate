@@ -72,9 +72,12 @@ pub trait SelectionSource: Send + Sync {
 pub trait TextClipboard: Send + Sync {
     /// Replaces the clipboard content with `text`, as the user's own copy.
     ///
-    /// Copy with this and not in another way while [`SelectionSource`] is in use: after a capture,
-    /// a copy that equals the selection could otherwise be taken for a late copy of the application
-    /// and undone.
+    /// Copy with this and not in another way while [`SelectionSource`] is in use. In the 5 s after
+    /// a capture, `text` takes the place of what the user had copied: if the application copies
+    /// late, `text` comes back. What the user copies afterwards stays. A copy made in another way
+    /// could be undone, if it equals the selection.
+    ///
+    /// After a failure within those 5 s, the earlier content is still protected.
     ///
     /// It waits for a running capture to end, and up to about 0.8 s for other programs that keep
     /// the clipboard locked, so do not call it on the UI thread.
@@ -238,7 +241,7 @@ impl std::error::Error for SelectionError {}
 pub enum CopyTextError {
     /// Another program kept the clipboard locked. Its content has not changed.
     ClipboardBusy,
-    /// The earlier content may be gone too.
+    /// The earlier content may be gone too, unless a capture has just ended.
     Os(OsError),
 }
 
