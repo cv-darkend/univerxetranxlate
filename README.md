@@ -6,16 +6,38 @@ text in any application, press a hotkey and read the translation in a small popu
 
 ## Status
 
-Early technical spike for x86_64: the hotkey, the translation and the popup work, without a tray
-icon, settings or an installer.
+Early version for x86_64: the hotkey, the translation and the popup work, without a tray icon,
+settings or an installer.
 
-- Windows: automatic tests on a real Windows cover the popup, the clipboard and the hotkey. It is
-  not yet tested by hand with real applications.
+- Windows: automatic tests on a real Windows cover the popup, the clipboard and the hotkey. It has
+  also been used by hand in a browser without problems; other applications have not been tried yet.
 - Linux: made for KDE Plasma 6 on Wayland, and tested on a virtual one. Other Wayland desktops need
   the protocols `ext_data_control_manager_v1` and `zwlr_layer_shell_v1` and the `GlobalShortcuts`
   portal; the program says which one is missing. X11 is not supported.
 
 ## Use
+
+### Download
+
+The [latest release](https://github.com/cv-darkend/univerxetranxlate/releases/latest) has one file
+for each system. No account is needed.
+
+- **Windows** 10 (1703 or later) and 11: `univerxetranxlate-windows-x86_64.zip`. Right-click it and
+  choose **Extract All**, then open `univerxetranxlate.exe` in the new folder. The `.exe` is not
+  signed, so SmartScreen can show "Windows protected your PC": choose **More info** and then **Run
+  anyway**.
+- **Linux**: `univerxetranxlate-linux-x86_64.tar.gz`. Unpack it and go to its folder:
+
+  ```sh
+  tar -xf univerxetranxlate-linux-x86_64.tar.gz
+  cd univerxetranxlate-linux-x86_64
+  ./univerxetranxlate --help
+  ```
+
+  It needs glibc 2.39 or later and the library `libxkbcommon.so.0`, which desktops with Wayland
+  have. The program starts on Debian 13, Ubuntu 24.04 and 26.04, Fedora 40 and 44, openSUSE Leap 16
+  and Arch Linux, but not on Debian 12. That is only about starting: "Status" says which desktops
+  it works on.
 
 ### On Windows
 
@@ -44,7 +66,7 @@ that names the program; it does not add it to the menu:
 mkdir -p ~/.local/share/applications && printf '[Desktop Entry]\nType=Application\nName=univerxetranxlate\nNoDisplay=true\n' > ~/.local/share/applications/io.github.cv_darkend.univerxetranxlate.desktop
 ```
 
-Then start `univerxetranxlate` in a terminal, which has to stay open. The first time, the desktop
+Then start `./univerxetranxlate` in a terminal, which has to stay open. The first time, the desktop
 opens a window that asks whether the program may have `Ctrl+Q`. Accept it there or choose other keys;
 Plasma warns that `Ctrl+Q` is also the usual key to quit. The terminal then says which keys are in
 force. Later you can change them in the shortcuts page of the system settings, and also there if you
@@ -180,3 +202,8 @@ using, with `cargo test --workspace --locked -- --test-threads=1`.
 ## License
 
 [MPL-2.0](LICENSE). The shaders in `crates/app/shaders` are compiled from GPUI (Apache-2.0).
+
+Each download has the licenses of the software inside its program: `THIRD-PARTY-LICENSES` for the
+Rust packages and `RUST-STANDARD-LIBRARY-LICENSES.html` for the Rust standard library. CI makes the
+first one from `about.toml` and `about.hbs` with
+[cargo-about](https://github.com/EmbarkStudios/cargo-about).

@@ -25,14 +25,21 @@ defaults:
     shell: bash
 
 # Both jobs skip pull requests from this repository's own feat/ branches: the push already
-# tested that commit, and the minutes of a private repository are limited.
+# tested that commit.
+#
+# Each job uploads the file that a release offers for its system, with the license texts in it.
 jobs:
   linux:
     if: >-
       github.event_name != 'pull_request' || !startsWith(github.head_ref, 'feat/') ||
       github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Not "latest": the binary needs the glibc of the system that builds it, or a newer one. The one
+    # here is 2.39, and all the distributions that the README names have at least that.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NAME: univerxetranxlate-linux-x86_64
+      BIN: target/release/univerxetranxlate
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +61,89 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
 
+      # The runner's home directory is kept out of the panic messages.
+      - name: Build the release binary
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--remap-path-prefix=$HOME=~"
+          cargo build --release --locked -p univerxetranxlate
+
+      # The README names these libraries and this glibc version: change both together. The program
+      # also loads Wayland and Vulkan or EGL while it runs, and those are not in this list.
+      - name: Check what the binary needs
+        env:
+          LIBRARIES: ld-linux-x86-64.so.2 libc.so.6 libgcc_s.so.1 libm.so.6 libxkbcommon.so.0
+          GLIBC: "2.39"
+        run: |
+          ls -lh "$BIN"
+          needed=$(readelf --dynamic --wide "$BIN" | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p')
+          test -n "$needed"
+          echo "Libraries:" $needed
+          for library in $needed; do
+            [[ " $LIBRARIES " == *" $library "* ]] || { echo "::error::Not in the list: $library"; exit 1; }
+          done
+
+          newest=$(readelf --version-info --wide "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)
+          echo "Newest glibc version that it needs: $newest"
+          if [ "$(printf '%s\n' "$newest" "GLIBC_$GLIBC" | sort -V | tail -n 1)" != "GLIBC_$GLIBC" ]; then
+            echo "::error::It needs $newest, and the README says $GLIBC"
+            exit 1
+          fi
+
+          if grep -qF "$HOME" "$BIN"; then
+            echo "::warning::The binary contains the build machine's home path ($HOME)"
+          fi
+
+      # about.toml says how to correct an error here.
+      - name: Collect the licenses
+        env:
+          ABOUT: cargo-about-0.9.3-x86_64-unknown-linux-musl
+          ABOUT_SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+          TARGET: x86_64-unknown-linux-gnu
+        run: &licenses |
+          mkdir -p "dist/$NAME"
+          (
+            cd "$RUNNER_TEMP"
+            curl -fsSL --retry 3 -O "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$ABOUT.tar.gz"
+            echo "$ABOUT_SHA256  $ABOUT.tar.gz" | sha256sum --check
+            tar -xzf "$ABOUT.tar.gz"
+          )
+          list="dist/$NAME/THIRD-PARTY-LICENSES"
+          log="$RUNNER_TEMP/cargo-about.log"
+          "$RUNNER_TEMP/$ABOUT/cargo-about" generate --manifest-path crates/app/Cargo.toml \
+            --config about.toml --target "$TARGET" --locked --fail --output-file "$list" about.hbs \
+            2> "$log" || { cat "$log"; exit 1; }
+          # cargo-about goes on after these two problems.
+          if grep -F 'specified in clarification' "$log"; then
+            echo "::error::A license file is not the one that about.toml expects"
+            exit 1
+          fi
+          if grep -nE '<copyright holders?>|<owner>' "$list"; then
+            echo "::error::A crate got a generic license text without its authors"
+            exit 1
+          fi
+          cp LICENSE "dist/$NAME/"
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" \
+            "dist/$NAME/RUST-STANDARD-LIBRARY-LICENSES.html"
+          ls -l "dist/$NAME"
+
+      # An artifact loses the executable bit, and a .tar.gz inside it does not.
+      - name: Pack the download and try it (--help)
+        run: |
+          cp "$BIN" "dist/$NAME/"
+          tar -C dist --owner=0 --group=0 -czf "dist/$NAME.tar.gz" "$NAME"
+          tar -tvf "dist/$NAME.tar.gz"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -C "$RUNNER_TEMP/unpacked" -xf "dist/$NAME.tar.gz"
+          "$RUNNER_TEMP/unpacked/$NAME/univerxetranxlate" --help
+
+      - name: Upload the download
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: dist/${{ env.NAME }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   windows:
     if: >-
       github.event_name != 'pull_request' || !startsWith(github.head_ref, 'feat/') ||
@@ -64,6 +154,7 @@ jobs:
       run:
         shell: pwsh
     env:
+      NAME: univerxetranxlate-windows-x86_64
       TARGET: x86_64-pc-windows-msvc
       EXE: target\x86_64-pc-windows-msvc\release\univerxetranxlate.exe
     steps:
@@ -129,12 +220,27 @@ jobs:
           & $env:EXE --help
           if ($LASTEXITCODE -ne 0) { throw "--help exited with $LASTEXITCODE" }
 
+      - name: Collect the licenses
+        shell: bash
+        env:
+          ABOUT: cargo-about-0.9.3-x86_64-pc-windows-msvc
+          ABOUT_SHA256: 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
+        run: *licenses
+
+      # Without a directory inside: the Explorer makes one when it extracts the files.
+      - name: Pack the download
+        run: |
+          Copy-Item $env:EXE "dist\$env:NAME"
+          Compress-Archive -Path "dist\$env:NAME\*" -DestinationPath "dist\$env:NAME.zip"
+          Expand-Archive "dist\$env:NAME.zip" "$env:RUNNER_TEMP\unpacked"
+          Get-ChildItem "$env:RUNNER_TEMP\unpacked" | Format-Table Length, Name
+
       # Uploaded before the tests, so a failing test does not withhold the .exe.
-      - name: Upload the .exe
+      - name: Upload the download
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: univerxetranxlate-windows-x86_64
-          path: ${{ env.EXE }}
+          name: ${{ env.NAME }}
+          path: dist/${{ env.NAME }}.zip
           if-no-files-found: error
           retention-days: 7
 

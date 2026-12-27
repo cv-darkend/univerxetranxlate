@@ -1,0 +1,205 @@
+# Which licenses the third-party crates in the released binaries may have. CI makes the file
+# THIRD-PARTY-LICENSES of each download from this and from about.hbs, with cargo-about.
+#
+# A crate with a choice of licenses gets the first one of this list. A license that is not here
+# stops the build: add it only after reading what it asks from somebody who gives out a binary.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The crates of this repository: their license is the file LICENSE.
+private = { ignore = true }
+
+# The rest says where the license text of a crate is when cargo-about does not find it. Without
+# this it uses a generic text with "<year> <copyright holders>", or misses a notice. When a new
+# version changes one of these files, the checksum no longer matches and CI stops: read the new file
+# and update the checksum. It is the SHA-256 of the file, or of the part from "start" to "end".
+
+# One file with several licenses.
+[aws-lc-rs.clarify]
+license = "ISC AND Apache-2.0"
+files = [{ path = "LICENSE", checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7" }]
+
+[aws-lc-sys.clarify]
+license = "ISC AND Apache-2.0 AND MIT AND BSD-3-Clause"
+files = [{ path = "LICENSE", checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e" }]
+
+[exr.clarify]
+license = "BSD-3-Clause"
+files = [{ path = "LICENSE.md", checksum = "97e4d3aa7a9e8ac31979c16ca8bb2b628a9cb72c3362185ad2bf4ad77f43551f" }]
+
+[libm.clarify]
+license = "MIT"
+files = [{ path = "LICENSE.txt", checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7" }]
+
+[sha1_smol.clarify]
+license = "BSD-3-Clause"
+files = [{ path = "LICENSE", checksum = "282a21b0710441c364025461a447362daf18f5798a7b72ae2f801a2aa536da51" }]
+
+# The package has no license file, but its repository does. AccessKit has parts of Chromium.
+[accesskit.clarify]
+license = "MIT AND BSD-3-Clause"
+git = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3" },
+    { path = "LICENSE.chromium", license = "BSD-3-Clause", checksum = "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308" },
+]
+
+[accesskit_atspi_common.clarify]
+license = "MIT AND BSD-3-Clause"
+git = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3" },
+    { path = "LICENSE.chromium", license = "BSD-3-Clause", checksum = "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308" },
+]
+
+[accesskit_consumer.clarify]
+license = "MIT AND BSD-3-Clause"
+git = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3" },
+    { path = "LICENSE.chromium", license = "BSD-3-Clause", checksum = "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308" },
+]
+
+[accesskit_unix.clarify]
+license = "MIT AND BSD-3-Clause"
+git = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3" },
+    { path = "LICENSE.chromium", license = "BSD-3-Clause", checksum = "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308" },
+]
+
+[accesskit_windows.clarify]
+license = "MIT AND BSD-3-Clause"
+git = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3" },
+    { path = "LICENSE.chromium", license = "BSD-3-Clause", checksum = "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308" },
+]
+
+[harfrust.clarify]
+license = "MIT"
+git = [{ path = "LICENSE", checksum = "3a7c3f0b887abb7c638faf022d29257418458614c6724b120ceeffb279f9c7d2" }]
+
+[lyon_geom.clarify]
+license = "MIT"
+git = [{ path = "LICENSE-MIT", checksum = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e" }]
+
+[lyon_path.clarify]
+license = "MIT"
+git = [{ path = "LICENSE-MIT", checksum = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e" }]
+
+# Its own commit is older than the license files of the repository.
+[pathfinder_geometry.clarify]
+license = "MIT"
+override-git-commit = "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0"
+git = [{ path = "LICENSE-MIT", checksum = "0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720" }]
+
+[pathfinder_simd.clarify]
+license = "MIT"
+git = [{ path = "LICENSE-MIT", checksum = "0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720" }]
+
+[profiling.clarify]
+license = "MIT"
+git = [{ path = "LICENSE-MIT", checksum = "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333" }]
+
+[profiling-procmacros.clarify]
+license = "MIT"
+git = [{ path = "LICENSE-MIT", checksum = "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333" }]
+
+[svg_fmt.clarify]
+license = "MIT"
+git = [{ path = "LICENSE", checksum = "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1" }]
+
+[taffy.clarify]
+license = "MIT"
+git = [{ path = "LICENSE", checksum = "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a" }]
+
+# Neither the package nor the commit it was made from has a license text. This takes the authors
+# and the name of the license from the package; about.hbs has the text, from the LICENSE that the
+# repository got later: https://gitlab.redox-os.org/redox-os/seahash
+[seahash.clarify]
+license = "MIT"
+files = [{ path = "Cargo.toml", checksum = "f4776c7f5fdbe36fdd9b0db98c3d0f996966fbf88fa07b01847e17751840ba05", start = "authors = [", end = "gitlab.redox-os.org/redox-os/seahash\"" }]
+
+# The program contains code made from Wayland protocol files, which have their own notices.
+[wayland-protocols-wlr]
+accepted = ["HPND-sell-variant"]
+
+[wayland-protocols-wlr.clarify]
+license = "MIT AND HPND-sell-variant"
+files = [
+    { path = "LICENSE.txt", license = "MIT", checksum = "1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161" },
+    { path = "wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml", license = "HPND-sell-variant", checksum = "7ae6846726bcbebac8b0262c76443ee32134d9f76f09187c1ad492f0b7106dfd", start = "Copyright ©", end = "THIS SOFTWARE." },
+]
+
+# The package says MIT, but GPUI uses its blur.xml, which says LGPL-2.1-or-later. That license asks
+# for its text, for the notice and for a way to build the program with a changed blur.xml. The
+# source code of this repository gives that way.
+[wayland-protocols-plasma]
+accepted = ["LGPL-2.1-or-later"]
+
+[wayland-protocols-plasma.clarify]
+license = "MIT AND LGPL-2.1-or-later"
+files = [
+    { path = "LICENSE.txt", license = "MIT", checksum = "1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161" },
+    { path = "plasma-wayland-protocols/src/protocols/blur.xml", license = "LGPL-2.1-or-later", checksum = "a8a8aaf9f9284d55960b0ca628469cd7c06646a5d69c5362a03a525f0ea773b7" },
+    { path = "plasma-wayland-protocols/LICENSES/LGPL-2.1-or-later.txt", license = "LGPL-2.1-or-later", checksum = "1ccf09bf2f598308df4bed9cd8e9657dc5cd0973d2800318f2e241486e2edf3f" },
+]
+
+# cargo-about does not look at files with this name in lower case.
+[windows.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-collections.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-core.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-future.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-implement.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-interface.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-link.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-numerics.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-registry.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-result.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-strings.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-sys.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-threading.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
