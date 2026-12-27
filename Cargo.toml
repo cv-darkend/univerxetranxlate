@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/platform", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MPL-2.0"
+repository = "https://github.com/cv-darkend/univerxetranxlate"
+publish = false
+
+[workspace.dependencies]
+univerxetranxlate-core = { path = "crates/core" }
+univerxetranxlate-platform = { path = "crates/platform" }
+# Exact versions: the committed shaders in crates/app/shaders belong to this GPUI release.
+gpui = "=0.3.0"
+# "wayland" only affects Linux; without it the demo window there is invisible. "x11" would add
+# a system library (libxkbcommon-x11) just for a system that is not supported yet.
+gpui_platform = { version = "=0.3.0", features = ["wayland"] }
+
+[profile.release]
+strip = true

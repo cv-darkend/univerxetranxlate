@@ -1,0 +1,14 @@
+[alias]
+# Cross-builds the release .exe from Linux; run it from the repository root.
+# GPUI cannot compile its shaders there, so it embeds the ones in crates/app/shaders.
+# On Windows use a plain `cargo build`, which compiles them with fxc.exe.
+build-windows = [
+    "build",
+    "--release",
+    "--target",
+    "x86_64-pc-windows-gnu",
+    "--config",
+    "env.GPUI_SHADERS_DIR.value='crates/app/shaders'",
+    "--config",
+    "env.GPUI_SHADERS_DIR.relative=true",
+]
