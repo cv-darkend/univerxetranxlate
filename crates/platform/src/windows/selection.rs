@@ -1,15 +1,16 @@
-//! The clipboard and the keyboard for [`capture`].
+//! The clipboard, the keyboard and the processes for [`capture`].
 
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, SetLastError,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, ERROR_SUCCESS, GetLastError, GlobalFree,
+    HANDLE, HGLOBAL, HWND, LPARAM, SetLastError, TRUE,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
@@ -22,17 +23,25 @@ use windows_sys::Win32::System::Ole::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_C, VK_LCONTROL,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_Q, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_C, VK_LBUTTON,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_Q, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SPACE, VK_Z,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, EnumChildWindows, GetForegroundWindow,
+    GetWindowThreadProcessId, HWND_MESSAGE, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL,
+};
+use windows_sys::core::{BOOL, PCWSTR};
 use windows_sys::w;
 
 use super::{Windows, last_error};
-use crate::capture::{CaptureSystem, Fault, capture};
+use crate::capture::{self, CaptureSystem, Fault, Guard, POLL, capture, tend, wait_for_keys};
 use crate::{OsError, SelectionError, SelectionSource};
 
 const TEXT: u32 = CF_UNICODETEXT as u32;
+
+/// How long the program that copied last may take to answer, in milliseconds.
+const OWNER_TIMEOUT: u32 = 250;
 
 const MODIFIERS: [VIRTUAL_KEY; 8] = [
     VK_LCONTROL,
@@ -45,59 +54,118 @@ const MODIFIERS: [VIRTUAL_KEY; 8] = [
     VK_RWIN,
 ];
 
+/// What the last capture left for its thread, or for the next capture.
+struct Guarded {
+    guard: Option<Guard<Snapshot>>,
+    /// Counts the captures, so that each thread only serves its own.
+    capture: u64,
+}
+
+static GUARDED: Mutex<Guarded> = Mutex::new(Guarded {
+    guard: None,
+    capture: 0,
+});
+
 impl SelectionSource for Windows {
     fn selected_text(&self) -> Result<Option<String>, SelectionError> {
-        // Two captures at once would each take the other's copy for the user's clipboard.
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let _turn = lock(&ONE_AT_A_TIME);
 
-        capture(&mut Session {
-            window: OwnerWindow::new().map_err(SelectionError::ClipboardUnreadable)?,
-            start: Instant::now(),
-        })
+        // The guard of the previous capture goes on while the user releases the keys.
+        wait_for_keys(&mut Session)?;
+        let mut guarded = lock(&GUARDED);
+        let answer = capture(&mut Session, &mut guarded.guard);
+        guarded.capture += 1;
+        if guarded.guard.is_some() {
+            let own = guarded.capture;
+            let thread = thread::Builder::new()
+                .name("clipboard guard".to_owned())
+                .spawn(move || keep_clipboard(own));
+            if thread.is_err() {
+                guarded.guard = None;
+            }
+        }
+        answer
     }
 }
 
-/// One capture.
-struct Session {
-    window: OwnerWindow,
-    start: Instant,
+/// Undoes late copies until the guard ends or a new capture takes it over.
+fn keep_clipboard(own: u64) {
+    loop {
+        {
+            let mut guarded = lock(&GUARDED);
+            if guarded.capture != own {
+                return;
+            }
+            let Some(guard) = &mut guarded.guard else {
+                return;
+            };
+            if !tend(&mut Session, guard) {
+                guarded.guard = None;
+                return;
+            }
+        }
+        thread::sleep(POLL);
+    }
 }
+
+/// Nothing here leaves the data half changed if it panics.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The desktop that the user is working on.
+struct Session;
 
 /// The content of each format, in the order of the clipboard.
 struct Snapshot(Vec<(u32, Vec<u8>)>);
 
 impl CaptureSystem for Session {
     type Snapshot = Snapshot;
+    type Clipboard<'a> = Clipboard;
 
-    fn hotkey_is_down(&mut self) -> bool {
-        is_down(VK_Q)
+    fn keys_are_down(&mut self) -> bool {
+        is_down(VK_Q) || MODIFIERS.into_iter().any(is_down)
     }
 
-    fn snapshot(&mut self) -> Result<(Snapshot, u32), Fault> {
-        let clipboard = Clipboard::open(&self.window)?;
-        let mut contents = Vec::new();
-        for format in clipboard.formats().map_err(Fault::Failed)? {
-            if !is_memory(format) {
-                continue;
-            }
-            match clipboard.bytes(format) {
-                Ok(bytes) => contents.push((format, bytes)),
-                // Better no translation than losing the text that the user had copied.
-                Err(error) if format == TEXT => return Err(Fault::Failed(error)),
-                // Some applications announce formats that they then do not deliver.
-                Err(_) => {}
-            }
+    fn user_acts_on(&mut self, processes: &[u32]) -> bool {
+        // From the space bar to Z are the arrows, Insert, Delete, digits and letters.
+        [VK_LBUTTON, VK_RBUTTON, VK_RETURN]
+            .into_iter()
+            .chain(VK_SPACE..=VK_Z)
+            .any(|key| key != VK_Q && is_down(key))
+            && self
+                .foreground()
+                .iter()
+                .any(|process| processes.contains(process))
+    }
+
+    /// The process of the focused window and those of the windows inside it. A packaged
+    /// application has its window inside one of ApplicationFrameHost.exe, and an embedded browser
+    /// has its own process.
+    fn foreground(&mut self) -> Vec<u32> {
+        unsafe extern "system" fn add(window: HWND, processes: LPARAM) -> BOOL {
+            // SAFETY: it is the vector below, which nobody else uses during the enumeration.
+            let processes = unsafe { &mut *(processes as *mut Vec<u32>) };
+            processes.extend(process_of(window));
+            TRUE
         }
-        // Reading can make the owner deliver content, which changes the number, so it goes last.
-        Ok((Snapshot(contents), self.sequence()))
+
+        // SAFETY: it takes nothing. The window is null while the focus changes.
+        let window = unsafe { GetForegroundWindow() };
+        if window.is_null() {
+            return Vec::new();
+        }
+        let mut processes = Vec::from_iter(process_of(window));
+        // SAFETY: `add` only runs during this call, while the vector is alive.
+        unsafe { EnumChildWindows(window, Some(add), &raw mut processes as LPARAM) };
+        processes.sort_unstable();
+        processes.dedup();
+        processes
     }
 
-    fn sequence(&mut self) -> u32 {
-        // SAFETY: it takes nothing and only reads a counter.
-        unsafe { GetClipboardSequenceNumber() }
-    }
-
+    /// The user holds none, or [`wait_for_keys`] would not have ended. This is for one pressed in
+    /// the last moment.
     fn release_modifiers(&mut self) -> Result<(), OsError> {
         let held: Vec<INPUT> = MODIFIERS
             .into_iter()
@@ -124,42 +192,75 @@ impl CaptureSystem for Session {
         sent
     }
 
-    fn read_text(&mut self) -> Result<Option<String>, Fault> {
-        let clipboard = Clipboard::open(&self.window)?;
-        // SAFETY: it takes a number and only looks.
-        if unsafe { IsClipboardFormatAvailable(TEXT) } == 0 {
-            return Ok(None);
-        }
-        let bytes = clipboard.bytes(TEXT).map_err(Fault::Failed)?;
-        let units: Vec<u16> = bytes
-            .as_chunks()
-            .0
-            .iter()
-            .map(|unit| u16::from_le_bytes(*unit))
-            .take_while(|unit| *unit != 0)
-            .collect();
-        Ok(Some(String::from_utf16_lossy(&units)))
+    fn sequence(&mut self) -> u32 {
+        sequence()
     }
 
-    fn restore(&mut self, snapshot: &Snapshot) -> Result<(), Fault> {
-        // Everything that can fail for lack of memory comes before the clipboard is emptied.
-        let contents = snapshot
-            .0
-            .iter()
-            .map(|(format, bytes)| Ok((*format, GlobalMemory::new(bytes)?)))
-            .collect::<Result<Vec<_>, OsError>>()
-            .map_err(Fault::Failed)?;
-        let clipboard = Clipboard::open(&self.window)?;
-        clipboard.replace(contents).map_err(Fault::Failed)
+    fn open(&mut self) -> Result<Clipboard, Fault> {
+        // Reading and emptying the clipboard can both wait for its owner, without a limit.
+        if !owner_answers() {
+            return Err(Fault::Busy);
+        }
+        let window = OwnerWindow::new()?;
+        // SAFETY: the window belongs to this thread and outlives the open clipboard.
+        if unsafe { OpenClipboard(window.0) } == 0 {
+            return Err(Fault::Busy);
+        }
+        Ok(Clipboard { open: Open, window })
     }
 
     fn now(&mut self) -> Duration {
-        self.start.elapsed()
+        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+        START.elapsed()
     }
 
     fn sleep(&mut self, time: Duration) {
         thread::sleep(time);
     }
+}
+
+fn sequence() -> u32 {
+    // SAFETY: it takes nothing and only reads a counter.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+fn owner_window() -> HWND {
+    // SAFETY: it takes nothing and only reads a handle, which is null if there is no owner.
+    unsafe { GetClipboardOwner() }
+}
+
+fn process_of(window: HWND) -> Option<u32> {
+    let mut process = 0;
+    // SAFETY: Windows checks the handle, and the number is a local that the call fills in.
+    let thread = unsafe { GetWindowThreadProcessId(window, &mut process) };
+    (thread != 0).then_some(process)
+}
+
+/// The program that copied last can deliver what it promised, or there is none.
+fn owner_answers() -> bool {
+    let window = owner_window();
+    if window.is_null() {
+        return true;
+    }
+    // SAFETY: Windows checks the handle, and this message carries nothing and asks for nothing.
+    let answered = unsafe {
+        SendMessageTimeoutW(
+            window,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG,
+            OWNER_TIMEOUT,
+            null_mut(),
+        )
+    };
+    // A window that is gone, or that belongs to a program with more rights, does not hang.
+    // SAFETY: it only reads the error of this thread.
+    answered != 0
+        || matches!(
+            unsafe { GetLastError() },
+            ERROR_INVALID_WINDOW_HANDLE | ERROR_ACCESS_DENIED
+        )
 }
 
 /// The format is a block of memory that can be copied and still means something afterwards.
@@ -176,18 +277,26 @@ fn is_memory(format: u32) -> bool {
         CF_DSPENHMETAFILE,
     ];
     // OLE's own notes refer to an object that its application drops with the first change.
-    // SAFETY: both names are constants that end in zero.
-    let ole = unsafe {
-        [
-            RegisterClipboardFormatW(w!("DataObject")),
-            RegisterClipboardFormatW(w!("Ole Private Data")),
-        ]
-    };
+    let ole = [
+        registered(w!("DataObject")),
+        registered(w!("Ole Private Data")),
+    ];
     // From the first private format to the last GDI object, only the owner knows what they are.
     let private = u32::from(CF_PRIVATEFIRST)..=u32::from(CF_GDIOBJLAST);
     !HANDLES.map(u32::from).contains(&format)
         && !private.contains(&format)
         && !ole.contains(&format)
+}
+
+/// The number of a named format. The name must come from `w!`.
+fn registered(name: PCWSTR) -> u32 {
+    // SAFETY: `w!` makes constants that end in zero.
+    unsafe { RegisterClipboardFormatW(name) }
+}
+
+fn has(format: u32) -> bool {
+    // SAFETY: it takes a number and only looks.
+    unsafe { IsClipboardFormatAvailable(format) != 0 }
 }
 
 /// An invisible window. The clipboard only accepts content from a window.
@@ -227,17 +336,98 @@ impl Drop for OwnerWindow {
 }
 
 /// The open clipboard, locked for every other program until it is dropped.
-struct Clipboard;
+struct Clipboard {
+    // The order matters: the clipboard closes first.
+    open: Open,
+    window: OwnerWindow,
+}
 
-impl Clipboard {
-    fn open(window: &OwnerWindow) -> Result<Self, Fault> {
-        // SAFETY: the window belongs to this thread and outlives the call.
-        if unsafe { OpenClipboard(window.0) } == 0 {
-            return Err(Fault::Busy);
-        }
-        Ok(Self)
+/// Closes the clipboard.
+struct Open;
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // SAFETY: this thread opened it.
+        unsafe { CloseClipboard() };
+    }
+}
+
+impl capture::OpenClipboard for Clipboard {
+    type Snapshot = Snapshot;
+
+    fn sequence(&self) -> u32 {
+        sequence()
     }
 
+    fn owner(&self) -> Option<u32> {
+        process_of(owner_window())
+    }
+
+    fn is_private(&self) -> bool {
+        // The first is Microsoft's; the second is an older convention.
+        [
+            w!("ExcludeClipboardContentFromMonitorProcessing"),
+            w!("Clipboard Viewer Ignore"),
+        ]
+        .into_iter()
+        .any(|name| has(registered(name)))
+    }
+
+    fn text(&self) -> Result<Option<String>, OsError> {
+        if !has(TEXT) {
+            return Ok(None);
+        }
+        let bytes = self.bytes(TEXT)?;
+        let units: Vec<u16> = bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|unit| u16::from_le_bytes(*unit))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        Ok(Some(String::from_utf16_lossy(&units)))
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, OsError> {
+        let mut contents = Vec::new();
+        for format in self.formats()? {
+            if !is_memory(format) {
+                continue;
+            }
+            match self.bytes(format) {
+                Ok(bytes) => contents.push((format, bytes)),
+                // Better no translation than losing the text that the user had copied.
+                Err(error) if format == TEXT => return Err(error),
+                // Some applications announce formats that they then do not deliver.
+                Err(_) => {}
+            }
+        }
+        Ok(Snapshot(contents))
+    }
+
+    fn replace(self, snapshot: &Snapshot) -> Result<u32, OsError> {
+        // Everything that can fail for lack of memory comes before the clipboard is emptied.
+        let contents = snapshot
+            .0
+            .iter()
+            .map(|(format, bytes)| Ok((*format, GlobalMemory::new(bytes)?)))
+            .collect::<Result<Vec<_>, OsError>>()?;
+        self.put(contents)?;
+
+        // Closing may still change the number. While our window is the owner, the content is ours.
+        let Self { open, window } = self;
+        let inside = sequence();
+        drop(open);
+        let outside = sequence();
+        Ok(if owner_window() == window.0 {
+            outside
+        } else {
+            inside
+        })
+    }
+}
+
+impl Clipboard {
     fn formats(&self) -> Result<Vec<u32>, OsError> {
         let mut formats = Vec::new();
         let mut format = 0;
@@ -287,7 +477,7 @@ impl Clipboard {
     }
 
     /// Replaces the whole content. It puts every format it can, even if one fails.
-    fn replace(&self, contents: Vec<(u32, GlobalMemory)>) -> Result<(), OsError> {
+    fn put(&self, contents: Vec<(u32, GlobalMemory)>) -> Result<(), OsError> {
         // SAFETY: the clipboard is open.
         if unsafe { EmptyClipboard() } == 0 {
             return Err(last_error("EmptyClipboard"));
@@ -303,13 +493,6 @@ impl Clipboard {
             }
         }
         result
-    }
-}
-
-impl Drop for Clipboard {
-    fn drop(&mut self) {
-        // SAFETY: this thread opened it.
-        unsafe { CloseClipboard() };
     }
 }
 
@@ -417,14 +600,7 @@ mod tests {
         ] {
             assert!(!is_memory(format.into()), "{format}");
         }
-        // SAFETY: both names are constants that end in zero.
-        let (html, ole) = unsafe {
-            (
-                RegisterClipboardFormatW(w!("HTML Format")),
-                RegisterClipboardFormatW(w!("DataObject")),
-            )
-        };
-        assert!(is_memory(html));
-        assert!(!is_memory(ole));
+        assert!(is_memory(registered(w!("HTML Format"))));
+        assert!(!is_memory(registered(w!("DataObject"))));
     }
 }

@@ -1,4 +1,15 @@
 //! The order of a selection capture, apart from the system calls so that it is tested everywhere.
+//!
+//! Ctrl+C is a request that the application answers whenever it wants, and the clipboard has a
+//! single content for everybody. So each content is attributed to the program that put it there:
+//!
+//! - **The application that got the Ctrl+C**, recognized by its processes: that is the selection.
+//!   It is undone, also when it comes after the answer; a [`Guard`] waits for it.
+//! - **The application of an earlier capture** whose copy comes late: undone and ignored.
+//! - **Nobody.** Some applications copy without a window, and Windows then does not say who it was.
+//!   While the capture waits for the copy it counts as the selection, unless it carries the mark
+//!   that password managers use. Afterwards it is undone only if it is the selection once more.
+//! - **Any other program**: neither the selection nor touched. It is what the user has now.
 
 use std::time::Duration;
 
@@ -6,64 +17,104 @@ use crate::{OsError, SelectionError};
 
 /// How long the application may take to put the selection on the clipboard.
 const COPY_TIMEOUT: Duration = Duration::from_millis(600);
-/// How long the user may hold the hotkey. Holding it for a second must still work.
-const HOTKEY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the user may hold the keys. Holding them for a second must still work.
+const KEYS_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long to insist on reading a clipboard that another program has locked.
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 /// The same for restoring it. Longer, because giving up loses what the user had copied.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long after the answer a late copy is still undone.
+const GUARD_TIME: Duration = Duration::from_secs(5);
 /// The pause between two looks at the keyboard or the clipboard.
-const POLL: Duration = Duration::from_millis(10);
+pub(crate) const POLL: Duration = Duration::from_millis(10);
 
 /// Why a clipboard operation did not happen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
-    /// Another program has the clipboard open; it normally closes it within milliseconds.
+    /// Another program has the clipboard open, or its owner does not answer.
     Busy,
     Failed(OsError),
 }
 
+impl From<OsError> for Fault {
+    fn from(error: OsError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// What a capture needs from the operating system.
 pub(crate) trait CaptureSystem {
-    /// The clipboard content. It has no `Debug` on purpose.
+    /// A clipboard content. It has no `Debug` on purpose.
     type Snapshot;
+    type Clipboard<'a>: OpenClipboard<Snapshot = Self::Snapshot>
+    where
+        Self: 'a;
 
-    /// The non-modifier key of the hotkey is physically down.
-    fn hotkey_is_down(&mut self) -> bool;
-    /// Copies the clipboard content, with the sequence number it had. Fails if there is text that
-    /// cannot be copied.
-    fn snapshot(&mut self) -> Result<(Self::Snapshot, u32), Fault>;
-    /// A number that changes whenever the clipboard does.
-    fn sequence(&mut self) -> u32;
+    /// The letter of the hotkey or any modifier is physically down.
+    fn keys_are_down(&mut self) -> bool;
+    /// The user is pressing a key or a mouse button, other than the hotkey and Esc, and one of
+    /// these processes gets it.
+    fn user_acts_on(&mut self, processes: &[u32]) -> bool;
+    /// The processes of the application that has the focus.
+    fn foreground(&mut self) -> Vec<u32>;
     fn release_modifiers(&mut self) -> Result<(), OsError>;
     fn send_copy(&mut self) -> Result<(), OsError>;
-    fn read_text(&mut self) -> Result<Option<String>, Fault>;
-    /// Replaces the clipboard content. After a failure it can be called again.
-    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), Fault>;
+    /// A number that changes whenever the clipboard does.
+    fn sequence(&mut self) -> u32;
+    fn open(&mut self) -> Result<Self::Clipboard<'_>, Fault>;
     /// Time since any fixed moment.
     fn now(&mut self) -> Duration;
     fn sleep(&mut self, time: Duration);
 }
 
-/// Reads the selected text and leaves the clipboard as it was.
-///
-/// The hotkey's letter must be up before anything is sent: releasing Ctrl while the letter repeats
-/// would type it over the user's selection.
-pub(crate) fn capture<S: CaptureSystem>(system: &mut S) -> Result<Option<String>, SelectionError> {
-    wait_for_hotkey_release(system)?;
-    let (snapshot, before) = remember(system)?;
-    let copied = copy_and_read(system, before);
-    // The only way out once Ctrl+C may have been sent.
-    if system.sequence() != before {
-        retry(system, RESTORE_TIMEOUT, |_| true, |s| s.restore(&snapshot))
-            .map_err(|_| SelectionError::ClipboardNotRestored)?;
-    }
-    copied
+/// The clipboard while no other program can change it.
+pub(crate) trait OpenClipboard {
+    type Snapshot;
+
+    fn sequence(&self) -> u32;
+    /// The process that put the content there, if it did so with a window that still exists.
+    fn owner(&self) -> Option<u32>;
+    /// The content asks not to be read by programs that watch the clipboard.
+    fn is_private(&self) -> bool;
+    fn text(&self) -> Result<Option<String>, OsError>;
+    /// Copies the whole content. Fails if there is text that cannot be copied.
+    fn snapshot(&self) -> Result<Self::Snapshot, OsError>;
+    /// Replaces the content and closes the clipboard. Returns the new sequence number.
+    fn replace(self, snapshot: &Self::Snapshot) -> Result<u32, OsError>;
 }
 
-fn wait_for_hotkey_release<S: CaptureSystem>(system: &mut S) -> Result<(), SelectionError> {
-    let deadline = system.now() + HOTKEY_TIMEOUT;
-    while system.hotkey_is_down() {
+/// The user's clipboard content during a capture and for a while after it.
+pub(crate) struct Guard<T> {
+    snapshot: T,
+    /// The sequence number while the clipboard has that content.
+    clean: u32,
+    /// The processes of the application that got the Ctrl+C.
+    targets: Vec<u32>,
+    /// Those of earlier captures, whose copy may still come.
+    earlier: Vec<u32>,
+    /// The sequence number of the application's copy.
+    copied: Option<u32>,
+    /// The sequence number of a change that came before the user did anything.
+    noticed: Option<u32>,
+    selection: Option<String>,
+    until: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// The clipboard has the user's content.
+    Clean,
+    /// The user or another program has changed the clipboard, or is about to.
+    Ended,
+}
+
+/// Waits until the user has let go of the letter and every modifier.
+///
+/// Sending a modifier up while the user holds it would turn the next Ctrl+Q into a typed "q", and
+/// so would a letter that repeats. Either replaces the user's selection.
+pub(crate) fn wait_for_keys<S: CaptureSystem>(system: &mut S) -> Result<(), SelectionError> {
+    let deadline = system.now() + KEYS_TIMEOUT;
+    while system.keys_are_down() {
         if system.now() >= deadline {
             return Err(SelectionError::HotkeyHeld);
         }
@@ -72,23 +123,137 @@ fn wait_for_hotkey_release<S: CaptureSystem>(system: &mut S) -> Result<(), Selec
     Ok(())
 }
 
+/// Reads the selected text and puts the clipboard back. Call it after [`wait_for_keys`].
+///
+/// `guard` is what the previous capture left there. If this one leaves a guard, [`tend`] has to be
+/// called every [`POLL`] until it ends.
+pub(crate) fn capture<S: CaptureSystem>(
+    system: &mut S,
+    guard: &mut Option<Guard<S::Snapshot>>,
+) -> Result<Option<String>, SelectionError> {
+    // A late copy of the previous capture must not pass for the user's content.
+    if let Some(earlier) = guard {
+        let state = retry(system, READ_TIMEOUT, |_| true, |s| watch(s, earlier));
+        if state.map_err(unreadable)? == State::Ended {
+            *guard = None;
+        }
+    }
+    let targets = system.foreground();
+    let mut current = match guard.take() {
+        Some(earlier) => earlier.renew(targets),
+        None => remember(system, targets)?,
+    };
+
+    let answer = copy_and_read(system, &mut current);
+
+    // The only way out once Ctrl+C may have been sent.
+    let state = retry(
+        system,
+        RESTORE_TIMEOUT,
+        |_| true,
+        |s| watch(s, &mut current),
+    );
+    current.until = system.now() + GUARD_TIME;
+    if state != Ok(State::Ended) {
+        *guard = Some(current);
+    }
+    match state {
+        Ok(_) => answer,
+        Err(_) => Err(SelectionError::ClipboardNotRestored),
+    }
+}
+
+/// Undoes a copy that came after the answer. Returns whether the guard is still needed.
+pub(crate) fn tend<S: CaptureSystem>(system: &mut S, guard: &mut Guard<S::Snapshot>) -> bool {
+    match watch(system, guard) {
+        Ok(State::Clean) => system.now() < guard.until,
+        Ok(State::Ended) => false,
+        // A copy that could not be undone yet gets more time.
+        Err(_) => system.now() < guard.until + RESTORE_TIMEOUT,
+    }
+}
+
+impl<T> Guard<T> {
+    fn new(snapshot: T, clean: u32, targets: Vec<u32>) -> Self {
+        Self {
+            snapshot,
+            clean,
+            targets,
+            earlier: Vec::new(),
+            copied: None,
+            noticed: None,
+            selection: None,
+            until: Duration::ZERO,
+        }
+    }
+
+    /// The same content for a new capture.
+    fn renew(self, targets: Vec<u32>) -> Self {
+        let mut earlier = self.earlier;
+        earlier.extend(self.targets);
+        earlier.sort_unstable();
+        earlier.dedup();
+        Self {
+            earlier,
+            ..Self::new(self.snapshot, self.clean, targets)
+        }
+    }
+
+    /// Records the result of a restore.
+    fn settle<S: CaptureSystem>(
+        &mut self,
+        system: &mut S,
+        restored: Result<u32, OsError>,
+    ) -> Result<(), OsError> {
+        match restored {
+            Ok(sequence) => self.clean = sequence,
+            // It may have emptied the clipboard already. What is there now, without an owner, still
+            // has to be replaced.
+            Err(error) => {
+                let sequence = Some(system.sequence());
+                self.copied = sequence;
+                self.noticed = sequence;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// The content is there because of a capture: the application copied it.
+    fn is_copy<C: OpenClipboard>(&self, clipboard: &C) -> Result<bool, OsError> {
+        if let Some(owner) = clipboard.owner() {
+            return Ok(self.targets.contains(&owner) || self.earlier.contains(&owner));
+        }
+        Ok(self.copied == Some(clipboard.sequence())
+            || (self.selection.is_some() && clipboard.text()? == self.selection))
+    }
+}
+
 /// Copies the clipboard content while nobody changes it. Without this check, content that arrives
-/// during the copy would later pass for the selection and be replaced with older content.
-fn remember<S: CaptureSystem>(system: &mut S) -> Result<(S::Snapshot, u32), SelectionError> {
-    retry(system, READ_TIMEOUT, is_busy, |s| {
-        let (snapshot, sequence) = s.snapshot()?;
+/// during the copy would later be replaced with older content.
+fn remember<S: CaptureSystem>(
+    system: &mut S,
+    targets: Vec<u32>,
+) -> Result<Guard<S::Snapshot>, SelectionError> {
+    let (snapshot, sequence) = retry(system, READ_TIMEOUT, is_busy, |s| {
+        let clipboard = s.open()?;
+        let snapshot = clipboard.snapshot()?;
+        // Reading can make the owner deliver content, which changes the number, so it goes last.
+        let sequence = clipboard.sequence();
+        drop(clipboard);
         if s.sequence() == sequence {
             Ok((snapshot, sequence))
         } else {
             Err(Fault::Busy)
         }
     })
-    .map_err(unreadable)
+    .map_err(unreadable)?;
+    Ok(Guard::new(snapshot, sequence, targets))
 }
 
 fn copy_and_read<S: CaptureSystem>(
     system: &mut S,
-    before: u32,
+    guard: &mut Guard<S::Snapshot>,
 ) -> Result<Option<String>, SelectionError> {
     system
         .release_modifiers()
@@ -98,13 +263,14 @@ fn copy_and_read<S: CaptureSystem>(
 
     // Applications may change the clipboard in several steps, so a change without text is not the
     // end: the text may still come.
-    let mut seen = before;
+    let mut seen = guard.clean;
     loop {
-        let sequence = system.sequence();
-        if sequence != seen {
+        if system.sequence() != seen {
+            let (sequence, text) =
+                retry(system, READ_TIMEOUT, is_busy, |s| examine(s, guard)).map_err(unreadable)?;
             seen = sequence;
-            let text = retry(system, READ_TIMEOUT, is_busy, S::read_text).map_err(unreadable)?;
             if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+                guard.selection = Some(text.clone());
                 return Ok(Some(text));
             }
         }
@@ -113,6 +279,63 @@ fn copy_and_read<S: CaptureSystem>(
         }
         system.sleep(POLL);
     }
+}
+
+/// Looks at a change during the capture. Returns its sequence number, and its text if the
+/// application made it.
+fn examine<S: CaptureSystem>(
+    system: &mut S,
+    guard: &mut Guard<S::Snapshot>,
+) -> Result<(u32, Option<String>), Fault> {
+    let clipboard = system.open()?;
+    let (is_target, is_earlier) = match clipboard.owner() {
+        Some(owner) => (
+            guard.targets.contains(&owner),
+            guard.earlier.contains(&owner),
+        ),
+        None => (!clipboard.is_private(), false),
+    };
+    if is_target {
+        let text = clipboard.text()?;
+        let sequence = clipboard.sequence();
+        guard.copied = Some(sequence);
+        guard.noticed = Some(sequence);
+        Ok((sequence, text))
+    } else if is_earlier {
+        let restored = clipboard.replace(&guard.snapshot);
+        guard.settle(system, restored)?;
+        Ok((guard.clean, None))
+    } else {
+        guard.snapshot = clipboard.snapshot()?;
+        guard.clean = clipboard.sequence();
+        Ok((guard.clean, None))
+    }
+}
+
+/// Puts the user's content back if a copy of the application has replaced it.
+fn watch<S: CaptureSystem>(system: &mut S, guard: &mut Guard<S::Snapshot>) -> Result<State, Fault> {
+    let sequence = system.sequence();
+    // Once the user works in the application, its next copy may be theirs. Nothing tells the two
+    // apart, so a copy that comes then stays.
+    if guard.noticed != Some(sequence)
+        && (system.user_acts_on(&guard.targets) || system.user_acts_on(&guard.earlier))
+    {
+        return Ok(State::Ended);
+    }
+    if sequence == guard.clean {
+        return Ok(State::Clean);
+    }
+    guard.noticed = Some(sequence);
+    let clipboard = system.open()?;
+    if clipboard.sequence() != sequence {
+        return Err(Fault::Busy);
+    }
+    if !guard.is_copy(&clipboard)? {
+        return Ok(State::Ended);
+    }
+    let restored = clipboard.replace(&guard.snapshot);
+    guard.settle(system, restored)?;
+    Ok(State::Clean)
 }
 
 fn is_busy(fault: Fault) -> bool {
@@ -144,14 +367,26 @@ fn retry<S: CaptureSystem, T>(
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::*;
 
     const OLD: &str = "what the user had copied";
+    const NEW: &str = "copied by another program";
     const SELECTED: &str = "  señal 信号 🙂\r\n";
     const ERROR: OsError = OsError {
         operation: "FakeCall",
         code: 7,
     };
+
+    /// The application under test has two processes.
+    const APP: Option<u32> = Some(11);
+    const APP_CHILD: Option<u32> = Some(12);
+    const SECOND_APP: Option<u32> = Some(20);
+    const OTHER: Option<u32> = Some(30);
+    const NOBODY: Option<u32> = None;
+
+    const START: Duration = Duration::from_secs(5);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Step {
@@ -163,116 +398,140 @@ mod tests {
     }
     use Step::*;
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Content {
         Empty,
         Text(&'static str),
+        Secret(&'static str),
         Image,
     }
 
-    /// A clipboard, a keyboard and a clock that only moves when the capture sleeps.
+    /// A clipboard, a keyboard and a clock that only moves when somebody sleeps.
     struct Fake {
         now: Duration,
         steps: Vec<Step>,
         clipboard: Content,
+        owner: Option<u32>,
         sequence: u32,
-        /// What the application puts on the clipboard, and how long after Ctrl+C.
-        copies: Vec<(Duration, Content)>,
-        copy_sent_at: Option<Duration>,
-        hotkey_down_until: Duration,
-        /// Answers of each operation before it works; the last one repeats if it must never work.
-        snapshot_faults: Faults,
-        read_faults: Faults,
-        restore_faults: Faults,
+        /// Changes to come: when, what, and who makes them.
+        changes: Vec<(Duration, Content, Option<u32>)>,
+        /// What the focused application does on Ctrl+C, with times relative to it.
+        copies: Vec<(u64, Content, Option<u32>)>,
+        foreground: Vec<u32>,
+        keys_down_until: Duration,
+        /// When the user presses other keys in the focused application.
+        user_acts: Range<Duration>,
+        /// When another program has the clipboard open.
+        locked: Range<Duration>,
+        snapshot_error: bool,
+        text_error: bool,
+        /// How many restores fail before one works.
+        failing_restores: usize,
+        /// They fail after they have emptied the clipboard.
+        failures_empty_it: bool,
         release: Result<(), OsError>,
         send: Result<(), OsError>,
         /// Another program changes the clipboard right after the first snapshot.
         change_after_snapshot: bool,
     }
 
-    #[derive(Default)]
-    struct Faults {
-        first: Vec<Fault>,
-        forever: Option<Fault>,
-    }
-
-    impl Faults {
-        fn first(count: usize, fault: Fault) -> Self {
-            Self {
-                first: vec![fault; count],
-                forever: None,
-            }
-        }
-
-        fn forever(fault: Fault) -> Self {
-            Self {
-                first: vec![],
-                forever: Some(fault),
-            }
-        }
-
-        fn next(&mut self) -> Result<(), Fault> {
-            self.first.pop().or(self.forever).map_or(Ok(()), Err)
-        }
-    }
-
     fn ms(millis: u64) -> Duration {
         Duration::from_millis(millis)
     }
 
-    /// An application that copies `copies` after Ctrl+C.
-    fn fake(copies: &[(u64, Content)]) -> Fake {
+    /// Moments since the start of the test.
+    fn at(range: Range<u64>) -> Range<Duration> {
+        START + ms(range.start)..START + ms(range.end)
+    }
+
+    fn fake(copies: &[(u64, Content, Option<u32>)]) -> Fake {
         Fake {
-            now: ms(5_000),
+            now: START,
             steps: vec![],
             clipboard: Content::Text(OLD),
+            owner: OTHER,
             sequence: 40,
-            copies: copies.iter().map(|(at, c)| (ms(*at), c.clone())).collect(),
-            copy_sent_at: None,
-            hotkey_down_until: Duration::ZERO,
-            snapshot_faults: Faults::default(),
-            read_faults: Faults::default(),
-            restore_faults: Faults::default(),
+            changes: vec![],
+            copies: copies.to_vec(),
+            foreground: vec![11, 12],
+            keys_down_until: Duration::ZERO,
+            user_acts: at(0..0),
+            locked: at(0..0),
+            snapshot_error: false,
+            text_error: false,
+            failing_restores: 0,
+            failures_empty_it: false,
             release: Ok(()),
             send: Ok(()),
             change_after_snapshot: false,
         }
     }
 
+    /// An application that copies the selection after some milliseconds.
+    fn copying_at(millis: u64) -> Fake {
+        fake(&[(millis, Content::Text(SELECTED), APP)])
+    }
+
+    type FakeGuard = Option<Guard<Content>>;
+
     impl Fake {
-        fn set(&mut self, content: Content) {
+        fn set(&mut self, content: Content, owner: Option<u32>) {
             self.clipboard = content;
+            self.owner = owner;
             self.sequence += 1;
         }
 
         fn elapsed(&self) -> Duration {
-            self.now - ms(5_000)
+            self.now - START
         }
 
         fn count(&self, step: Step) -> usize {
             self.steps.iter().filter(|s| **s == step).count()
         }
+
+        fn change_at(&mut self, millis: u64, content: Content, owner: Option<u32>) {
+            self.changes.push((START + ms(millis), content, owner));
+            self.sleep(Duration::ZERO);
+        }
+
+        /// Time goes on after the answer, as it does for the user.
+        fn let_the_guard_end(&mut self, guard: &mut FakeGuard) {
+            let answered = self.now;
+            while guard.as_mut().is_some_and(|guard| tend(self, guard)) {
+                self.sleep(POLL);
+                assert!(self.now - answered <= ms(8_000), "the guard never ends");
+            }
+            *guard = None;
+            self.sleep(ms(100));
+        }
+
+        /// A whole capture: the answer, and what the clipboard has in the end.
+        fn run(&mut self) -> Result<Option<String>, SelectionError> {
+            let mut guard = None;
+            let answer = wait_for_keys(self).and_then(|()| capture(self, &mut guard));
+            self.let_the_guard_end(&mut guard);
+            answer
+        }
+    }
+
+    fn selected() -> Result<Option<String>, SelectionError> {
+        Ok(Some(SELECTED.to_owned()))
     }
 
     impl CaptureSystem for Fake {
         type Snapshot = Content;
+        type Clipboard<'a> = Open<'a>;
 
-        fn hotkey_is_down(&mut self) -> bool {
-            self.elapsed() < self.hotkey_down_until
+        fn keys_are_down(&mut self) -> bool {
+            self.elapsed() < self.keys_down_until
         }
 
-        fn snapshot(&mut self) -> Result<(Content, u32), Fault> {
-            self.steps.push(Snapshot);
-            self.snapshot_faults.next()?;
-            let snapshot = (self.clipboard.clone(), self.sequence);
-            if std::mem::take(&mut self.change_after_snapshot) {
-                self.set(Content::Text("copied by the user just now"));
-            }
-            Ok(snapshot)
+        fn user_acts_on(&mut self, processes: &[u32]) -> bool {
+            self.user_acts.contains(&self.now) && processes.contains(&self.foreground[0])
         }
 
-        fn sequence(&mut self) -> u32 {
-            self.sequence
+        fn foreground(&mut self) -> Vec<u32> {
+            self.foreground.clone()
         }
 
         fn release_modifiers(&mut self) -> Result<(), OsError> {
@@ -282,25 +541,22 @@ mod tests {
 
         fn send_copy(&mut self) -> Result<(), OsError> {
             self.steps.push(SendCopy);
-            self.copy_sent_at = Some(self.now);
+            for (after, content, owner) in std::mem::take(&mut self.copies) {
+                self.changes.push((self.now + ms(after), content, owner));
+            }
             self.sleep(Duration::ZERO);
             self.send
         }
 
-        fn read_text(&mut self) -> Result<Option<String>, Fault> {
-            self.steps.push(ReadText);
-            self.read_faults.next()?;
-            Ok(match self.clipboard {
-                Content::Text(text) => Some(text.to_owned()),
-                _ => None,
-            })
+        fn sequence(&mut self) -> u32 {
+            self.sequence
         }
 
-        fn restore(&mut self, snapshot: &Content) -> Result<(), Fault> {
-            self.steps.push(Restore);
-            self.restore_faults.next()?;
-            self.set(snapshot.clone());
-            Ok(())
+        fn open(&mut self) -> Result<Open<'_>, Fault> {
+            if self.locked.contains(&self.now) {
+                return Err(Fault::Busy);
+            }
+            Ok(Open(self.into()))
         }
 
         fn now(&mut self) -> Duration {
@@ -309,16 +565,73 @@ mod tests {
 
         fn sleep(&mut self, time: Duration) {
             self.now += time;
-            let Some(sent) = self.copy_sent_at else {
-                return;
-            };
-            while self
-                .copies
-                .first()
-                .is_some_and(|(at, _)| sent + *at <= self.now)
-            {
-                let (_, content) = self.copies.remove(0);
-                self.set(content);
+            self.changes.sort_by_key(|change| change.0);
+            while self.changes.first().is_some_and(|c| c.0 <= self.now) {
+                let (_, content, owner) = self.changes.remove(0);
+                self.set(content, owner);
+            }
+        }
+    }
+
+    struct Open<'a>(std::cell::RefCell<&'a mut Fake>);
+
+    impl OpenClipboard for Open<'_> {
+        type Snapshot = Content;
+
+        fn sequence(&self) -> u32 {
+            self.0.borrow().sequence
+        }
+
+        fn owner(&self) -> Option<u32> {
+            self.0.borrow().owner
+        }
+
+        fn is_private(&self) -> bool {
+            matches!(self.0.borrow().clipboard, Content::Secret(_))
+        }
+
+        fn text(&self) -> Result<Option<String>, OsError> {
+            let mut fake = self.0.borrow_mut();
+            fake.steps.push(ReadText);
+            if fake.text_error {
+                return Err(ERROR);
+            }
+            Ok(match fake.clipboard {
+                Content::Text(text) | Content::Secret(text) => Some(text.to_owned()),
+                _ => None,
+            })
+        }
+
+        fn snapshot(&self) -> Result<Content, OsError> {
+            let mut fake = self.0.borrow_mut();
+            fake.steps.push(Snapshot);
+            if fake.snapshot_error {
+                return Err(ERROR);
+            }
+            Ok(fake.clipboard)
+        }
+
+        fn replace(self, snapshot: &Content) -> Result<u32, OsError> {
+            let mut fake = self.0.borrow_mut();
+            fake.steps.push(Restore);
+            if fake.failing_restores > 0 {
+                fake.failing_restores -= 1;
+                if fake.failures_empty_it {
+                    fake.set(Content::Empty, NOBODY);
+                }
+                return Err(ERROR);
+            }
+            fake.set(*snapshot, NOBODY);
+            Ok(fake.sequence)
+        }
+    }
+
+    impl Drop for Open<'_> {
+        fn drop(&mut self) {
+            let mut fake = self.0.borrow_mut();
+            if fake.change_after_snapshot && fake.steps.last() == Some(&Snapshot) {
+                fake.change_after_snapshot = false;
+                fake.set(Content::Text(NEW), OTHER);
             }
         }
     }
@@ -326,42 +639,182 @@ mod tests {
     #[test]
     fn a_selection_is_read_in_the_specified_order_and_the_clipboard_restored() {
         for old in [Content::Text(OLD), Content::Image, Content::Empty] {
-            let mut system = fake(&[(30, Content::Text(SELECTED))]);
-            system.clipboard = old.clone();
-            assert_eq!(capture(&mut system), Ok(Some(SELECTED.to_owned())));
-            assert_eq!(
-                system.steps,
-                [Snapshot, ReleaseModifiers, SendCopy, ReadText, Restore]
-            );
-            assert_eq!(system.clipboard, old);
+            for owner in [APP, APP_CHILD, NOBODY] {
+                let mut system = fake(&[(30, Content::Text(SELECTED), owner)]);
+                system.clipboard = old;
+                assert_eq!(capture(&mut system, &mut None), selected());
+                assert_eq!(
+                    system.steps,
+                    [Snapshot, ReleaseModifiers, SendCopy, ReadText, Restore]
+                );
+                assert_eq!(system.clipboard, old);
+            }
         }
     }
 
     #[test]
     fn nothing_selected_ends_at_the_limit_without_touching_the_clipboard() {
         let mut system = fake(&[]);
-        assert_eq!(capture(&mut system), Ok(None));
-        assert_eq!(system.steps, [Snapshot, ReleaseModifiers, SendCopy]);
+        assert_eq!(capture(&mut system, &mut None), Ok(None));
         assert_eq!(system.elapsed(), ms(600));
+
+        let mut system = fake(&[]);
+        assert_eq!(system.run(), Ok(None));
+        assert_eq!(system.steps, [Snapshot, ReleaseModifiers, SendCopy]);
         assert_eq!(system.sequence, 40);
     }
 
     #[test]
     fn a_copy_counts_until_the_limit_and_not_after_it() {
-        let mut system = fake(&[(600, Content::Text(SELECTED))]);
-        assert_eq!(capture(&mut system), Ok(Some(SELECTED.to_owned())));
+        let mut system = copying_at(600);
+        assert_eq!(system.run(), selected());
         assert_eq!(system.clipboard, Content::Text(OLD));
 
-        let mut system = fake(&[(610, Content::Text(SELECTED))]);
-        assert_eq!(capture(&mut system), Ok(None));
+        for late in [610, 900, 5_500] {
+            let mut system = copying_at(late);
+            assert_eq!(system.run(), Ok(None));
+            assert!(system.elapsed() > ms(late));
+            assert_eq!(system.count(Restore), 1);
+            assert_eq!(system.clipboard, Content::Text(OLD));
+        }
+    }
+
+    #[test]
+    fn copies_that_the_application_repeats_are_undone() {
+        let mut system = fake(&[
+            (10, Content::Text(SELECTED), APP),
+            (700, Content::Text(SELECTED), APP),
+            (900, Content::Image, APP_CHILD),
+            (1_100, Content::Text(SELECTED), NOBODY),
+        ]);
+        assert_eq!(system.run(), selected());
+        assert_eq!(system.count(Restore), 4);
+        assert_eq!(system.clipboard, Content::Text(OLD));
+    }
+
+    #[test]
+    fn a_new_capture_takes_over_the_original_content() {
+        // The first copy comes: during the second capture, while the guard waits, and in the
+        // moment between the two.
+        for (pause, polls) in [(0, false), (400, true), (400, false)] {
+            let mut system = copying_at(900);
+            let mut guard = None;
+            assert_eq!(capture(&mut system, &mut guard), Ok(None));
+            for _ in 0..pause / 10 {
+                system.sleep(POLL);
+                if polls {
+                    assert!(tend(&mut system, guard.as_mut().unwrap()));
+                }
+            }
+            system.copies = vec![(400, Content::Text(SELECTED), APP)];
+            assert_eq!(capture(&mut system, &mut guard), selected());
+            system.let_the_guard_end(&mut guard);
+            assert_eq!(system.count(Snapshot), 1);
+            assert_eq!(system.clipboard, Content::Text(OLD));
+        }
+    }
+
+    #[test]
+    fn a_late_copy_of_another_application_is_not_the_selection_of_this_one() {
+        let mut system = copying_at(900);
+        let mut guard = None;
+        assert_eq!(capture(&mut system, &mut guard), Ok(None));
+        system.foreground = vec![20];
+        system.copies = vec![(500, Content::Text("second selection"), SECOND_APP)];
+        assert_eq!(
+            capture(&mut system, &mut guard),
+            Ok(Some("second selection".to_owned()))
+        );
+        system.let_the_guard_end(&mut guard);
+        assert_eq!(system.clipboard, Content::Text(OLD));
+    }
+
+    #[test]
+    fn a_new_capture_waits_for_a_late_copy_that_cannot_be_undone_yet() {
+        let mut system = copying_at(900);
+        let mut guard = None;
+        assert_eq!(capture(&mut system, &mut guard), Ok(None));
+        system.sleep(ms(400));
+        system.locked = at(0..2_000);
+        assert_eq!(
+            capture(&mut system, &mut guard),
+            Err(SelectionError::ClipboardBusy)
+        );
+        assert_eq!(system.count(SendCopy), 1);
+        system.let_the_guard_end(&mut guard);
+        assert_eq!(system.clipboard, Content::Text(OLD));
+    }
+
+    #[test]
+    fn a_copy_of_another_program_is_neither_the_selection_nor_replaced() {
+        for (content, owner) in [
+            (Content::Text(NEW), OTHER),
+            (Content::Image, OTHER),
+            (Content::Secret(NEW), OTHER),
+            (Content::Secret(NEW), NOBODY),
+        ] {
+            for when in [300, 800] {
+                let mut system = fake(&[]);
+                system.change_at(when, content, owner);
+                assert_eq!(system.run(), Ok(None));
+                assert_eq!(system.count(ReadText), 0);
+                assert_eq!(system.count(Restore), 0);
+                assert_eq!(system.clipboard, content);
+            }
+        }
+
+        // And it is what comes back if the application still copies.
+        let mut system = copying_at(400);
+        system.change_at(300, Content::Text(NEW), OTHER);
+        assert_eq!(system.run(), selected());
+        assert_eq!(system.clipboard, Content::Text(NEW));
+    }
+
+    #[test]
+    fn a_later_copy_without_owner_is_kept_unless_it_is_the_selection() {
+        let mut system = copying_at(10);
+        system.change_at(800, Content::Text(NEW), NOBODY);
+        assert_eq!(system.run(), selected());
+        assert_eq!(system.clipboard, Content::Text(NEW));
+    }
+
+    #[test]
+    fn a_newer_copy_made_while_the_restore_waits_is_kept() {
+        let mut system = copying_at(10);
+        system.change_at(60, Content::Text("newer copy"), OTHER);
+        system.failing_restores = 6;
+        assert_eq!(system.run(), selected());
+        assert_eq!(system.count(Restore), 5);
+        assert_eq!(system.clipboard, Content::Text("newer copy"));
+    }
+
+    #[test]
+    fn a_copy_that_the_user_makes_in_the_application_is_kept() {
+        // Also while the capture still tries to restore.
+        for failing_restores in [0, 100] {
+            let mut system = copying_at(10);
+            system.failing_restores = failing_restores;
+            system.user_acts = at(700..760);
+            system.change_at(710, Content::Text("copied by hand"), APP);
+            assert_eq!(system.run(), selected());
+            assert_eq!(system.clipboard, Content::Text("copied by hand"));
+        }
+
+        // What the user does elsewhere does not end the guard.
+        let mut system = copying_at(900);
+        let mut guard = None;
+        assert_eq!(capture(&mut system, &mut guard), Ok(None));
+        system.foreground = vec![20];
+        system.user_acts = at(700..760);
+        system.let_the_guard_end(&mut guard);
         assert_eq!(system.clipboard, Content::Text(OLD));
     }
 
     #[test]
     fn a_change_without_text_is_no_selection_and_is_undone() {
         for copied in [Content::Image, Content::Empty, Content::Text(" \r\n\t")] {
-            let mut system = fake(&[(20, copied)]);
-            assert_eq!(capture(&mut system), Ok(None));
+            let mut system = fake(&[(20, copied, APP)]);
+            assert_eq!(capture(&mut system, &mut None), Ok(None));
             assert_eq!(system.elapsed(), ms(600));
             assert_eq!(system.steps.last(), Some(&Restore));
             assert_eq!(system.clipboard, Content::Text(OLD));
@@ -370,39 +823,41 @@ mod tests {
 
     #[test]
     fn text_that_follows_an_emptied_clipboard_is_read() {
-        let mut system = fake(&[(20, Content::Empty), (90, Content::Text(SELECTED))]);
-        assert_eq!(capture(&mut system), Ok(Some(SELECTED.to_owned())));
+        let mut system = fake(&[
+            (20, Content::Empty, APP),
+            (90, Content::Text(SELECTED), APP),
+        ]);
+        assert_eq!(system.run(), selected());
         assert_eq!(system.count(ReadText), 2);
         assert_eq!(system.clipboard, Content::Text(OLD));
     }
 
     #[test]
     fn a_clipboard_locked_for_a_moment_is_tried_again() {
-        let mut system = fake(&[(10, Content::Text(SELECTED))]);
-        system.snapshot_faults = Faults::first(3, Fault::Busy);
-        system.read_faults = Faults::first(3, Fault::Busy);
-        system.restore_faults = Faults::first(3, Fault::Busy);
-        assert_eq!(capture(&mut system), Ok(Some(SELECTED.to_owned())));
-        assert_eq!(system.count(Snapshot), 4);
-        assert_eq!(system.count(ReadText), 4);
-        assert_eq!(system.count(Restore), 4);
-        assert_eq!(system.clipboard, Content::Text(OLD));
+        // At the snapshot, and at the read.
+        for locked in [at(0..30), at(10..200)] {
+            let mut system = copying_at(10);
+            system.locked = locked;
+            assert_eq!(system.run(), selected());
+            assert_eq!(system.clipboard, Content::Text(OLD));
+        }
     }
 
     #[test]
     fn nothing_is_sent_if_the_clipboard_cannot_be_remembered() {
-        for (fault, error) in [
-            (Fault::Busy, SelectionError::ClipboardBusy),
-            (
-                Fault::Failed(ERROR),
-                SelectionError::ClipboardUnreadable(ERROR),
-            ),
+        let mut locked = copying_at(10);
+        locked.locked = at(0..60_000);
+        let mut broken = copying_at(10);
+        broken.snapshot_error = true;
+        for (mut system, error) in [
+            (locked, SelectionError::ClipboardBusy),
+            (broken, SelectionError::ClipboardUnreadable(ERROR)),
         ] {
-            let mut system = fake(&[(10, Content::Text(SELECTED))]);
-            system.snapshot_faults = Faults::forever(fault);
-            assert_eq!(capture(&mut system), Err(error));
-            assert_eq!(system.count(Snapshot), system.steps.len());
+            let mut guard = None;
+            assert_eq!(capture(&mut system, &mut guard), Err(error));
+            assert!(guard.is_none());
             assert!(system.elapsed() <= ms(500));
+            assert_eq!(system.count(Snapshot), system.steps.len());
             assert_eq!(system.sequence, 40);
         }
     }
@@ -411,54 +866,43 @@ mod tests {
     fn a_change_during_the_snapshot_is_neither_lost_nor_taken_for_the_selection() {
         let mut system = fake(&[]);
         system.change_after_snapshot = true;
-        assert_eq!(capture(&mut system), Ok(None));
+        assert_eq!(system.run(), Ok(None));
         assert_eq!(
             system.steps,
             [Snapshot, Snapshot, ReleaseModifiers, SendCopy]
         );
-        assert_eq!(
-            system.clipboard,
-            Content::Text("copied by the user just now")
-        );
+        assert_eq!(system.clipboard, Content::Text(NEW));
     }
 
     #[test]
     fn a_rejected_key_event_is_reported_and_the_clipboard_kept() {
-        let mut system = fake(&[(0, Content::Text(SELECTED))]);
+        let mut system = copying_at(0);
         system.release = Err(ERROR);
-        assert_eq!(
-            capture(&mut system),
-            Err(SelectionError::CopyNotSent(ERROR))
-        );
+        assert_eq!(system.run(), Err(SelectionError::CopyNotSent(ERROR)));
         assert_eq!(system.steps, [Snapshot, ReleaseModifiers]);
         assert_eq!(system.clipboard, Content::Text(OLD));
 
-        // Even if part of the keys arrived and the application copied.
-        let mut system = fake(&[(0, Content::Text(SELECTED))]);
-        system.send = Err(ERROR);
-        assert_eq!(
-            capture(&mut system),
-            Err(SelectionError::CopyNotSent(ERROR))
-        );
-        assert_eq!(
-            system.steps,
-            [Snapshot, ReleaseModifiers, SendCopy, Restore]
-        );
-        assert_eq!(system.clipboard, Content::Text(OLD));
+        // Even if part of the keys arrived and the application copies, now or later.
+        for after in [0, 700] {
+            let mut system = copying_at(after);
+            system.send = Err(ERROR);
+            assert_eq!(system.run(), Err(SelectionError::CopyNotSent(ERROR)));
+            assert_eq!(system.count(Restore), 1);
+            assert_eq!(system.clipboard, Content::Text(OLD));
+        }
     }
 
     #[test]
     fn a_failed_read_is_an_error_and_the_clipboard_is_restored() {
-        for (fault, error) in [
-            (Fault::Busy, SelectionError::ClipboardBusy),
-            (
-                Fault::Failed(ERROR),
-                SelectionError::ClipboardUnreadable(ERROR),
-            ),
+        let mut locked = copying_at(10);
+        locked.locked = at(10..700);
+        let mut broken = copying_at(10);
+        broken.text_error = true;
+        for (mut system, error) in [
+            (locked, SelectionError::ClipboardBusy),
+            (broken, SelectionError::ClipboardUnreadable(ERROR)),
         ] {
-            let mut system = fake(&[(10, Content::Text(SELECTED))]);
-            system.read_faults = Faults::forever(fault);
-            assert_eq!(capture(&mut system), Err(error));
+            assert_eq!(capture(&mut system, &mut None), Err(error));
             assert_eq!(system.steps.last(), Some(&Restore));
             assert!(system.elapsed() <= ms(1_100));
             assert_eq!(system.clipboard, Content::Text(OLD));
@@ -467,55 +911,71 @@ mod tests {
 
     #[test]
     fn a_clipboard_that_cannot_be_restored_is_reported_after_bounded_attempts() {
-        for fault in [Fault::Busy, Fault::Failed(ERROR)] {
-            let mut system = fake(&[(10, Content::Text(SELECTED))]);
-            system.restore_faults = Faults::forever(fault);
-            assert_eq!(
-                capture(&mut system),
-                Err(SelectionError::ClipboardNotRestored)
-            );
-            assert!(system.count(Restore) > 100);
-            assert!(system.elapsed() <= ms(3_100));
-        }
-    }
+        let mut system = copying_at(10);
+        system.failing_restores = usize::MAX;
+        let mut guard = None;
+        assert_eq!(
+            capture(&mut system, &mut guard),
+            Err(SelectionError::ClipboardNotRestored)
+        );
+        assert!(system.count(Restore) > 100);
+        assert!(system.elapsed() <= ms(3_100));
 
-    #[test]
-    fn a_failed_restore_that_works_later_is_not_an_error() {
-        let mut system = fake(&[(10, Content::Text(SELECTED))]);
-        system.restore_faults = Faults::first(2, Fault::Failed(ERROR));
-        assert_eq!(capture(&mut system), Ok(Some(SELECTED.to_owned())));
+        // The guard goes on trying.
+        system.failing_restores = 50;
+        system.let_the_guard_end(&mut guard);
         assert_eq!(system.clipboard, Content::Text(OLD));
     }
 
     #[test]
-    fn nothing_is_sent_while_the_hotkey_is_down() {
-        let mut system = fake(&[(10, Content::Text(SELECTED))]);
-        system.hotkey_down_until = ms(1_000);
-        assert_eq!(capture(&mut system), Ok(Some(SELECTED.to_owned())));
-        assert_eq!(system.elapsed(), ms(1_010));
+    fn a_failed_restore_that_works_later_is_not_an_error() {
+        for failures_empty_it in [false, true] {
+            // At the end of the capture, and while the guard waits.
+            for copied_at in [10, 900] {
+                let mut system = copying_at(copied_at);
+                system.failing_restores = 2;
+                system.failures_empty_it = failures_empty_it;
+                assert!(system.run().is_ok());
+                assert_eq!(system.count(Restore), 3);
+                assert_eq!(system.clipboard, Content::Text(OLD));
+            }
+        }
+    }
 
-        let mut system = fake(&[(10, Content::Text(SELECTED))]);
-        system.hotkey_down_until = Duration::MAX;
-        assert_eq!(capture(&mut system), Err(SelectionError::HotkeyHeld));
+    #[test]
+    fn nothing_is_sent_while_a_key_is_down() {
+        let mut system = copying_at(10);
+        system.keys_down_until = ms(1_000);
+        assert_eq!(wait_for_keys(&mut system), Ok(()));
+        assert_eq!(system.elapsed(), ms(1_000));
         assert_eq!(system.steps, []);
+
+        let mut system = copying_at(10);
+        system.keys_down_until = Duration::MAX;
+        assert_eq!(wait_for_keys(&mut system), Err(SelectionError::HotkeyHeld));
         assert_eq!(system.elapsed(), ms(2_000));
+        assert_eq!(system.steps, []);
+        assert_eq!(
+            SelectionError::HotkeyHeld.to_string(),
+            "Ctrl+Q was held down for too long; release the keys and try again"
+        );
     }
 
     #[test]
     fn errors_never_show_the_text() {
         type Break = fn(&mut Fake);
         let breaks: [Break; 6] = [
-            |s| s.hotkey_down_until = Duration::MAX,
-            |s| s.snapshot_faults = Faults::forever(Fault::Busy),
+            |s| s.keys_down_until = Duration::MAX,
+            |s| s.locked = at(0..60_000),
             |s| s.send = Err(ERROR),
-            |s| s.read_faults = Faults::forever(Fault::Busy),
-            |s| s.read_faults = Faults::forever(Fault::Failed(ERROR)),
-            |s| s.restore_faults = Faults::forever(Fault::Failed(ERROR)),
+            |s| s.locked = at(10..700),
+            |s| s.text_error = true,
+            |s| s.failing_restores = usize::MAX,
         ];
         for break_it in breaks {
-            let mut system = fake(&[(10, Content::Text(SELECTED))]);
+            let mut system = copying_at(10);
             break_it(&mut system);
-            let error = capture(&mut system).expect_err("the capture must fail");
+            let error = system.run().expect_err("the capture must fail");
             let shown = format!("{error} {error:?}");
             assert!(!shown.contains("señal") && !shown.contains(OLD), "{shown}");
         }

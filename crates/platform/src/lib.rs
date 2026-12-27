@@ -30,7 +30,7 @@ pub trait HotkeySource: Send + Sync {
     ///
     /// `on_press` runs once per press (holding the keys does not repeat it) on a thread of its own.
     /// It should only hand the press over, for example to a channel: while it runs, the next
-    /// presses wait.
+    /// presses wait. A panic in it is reported as usual and does not end the registration.
     fn register_hotkey(
         &self,
         on_press: Box<dyn FnMut() + Send>,
@@ -45,12 +45,18 @@ pub trait SelectionSource: Send + Sync {
     /// not react to Ctrl+C, as elevated windows do not. The text is returned as it was copied,
     /// surrounding whitespace included.
     ///
-    /// Call it before showing any window, because the focused application gets the Ctrl+C. It
-    /// blocks: at most 600 ms for the application to copy, plus the time the user holds the hotkey
-    /// and the time other programs keep the clipboard locked. Never call it on the UI thread.
+    /// Call it before showing any window, because the focused application gets the Ctrl+C. Never
+    /// call it on the UI thread, because it blocks: up to 2 s until the user has released every
+    /// key, 600 ms for the application to copy, about 0.8 s for each of the two times it reads the
+    /// clipboard and 3.3 s to restore it, if other programs keep it locked. There is one exception
+    /// to these limits: a program that answers but takes long to deliver what it had copied.
     /// Simultaneous calls run one after the other.
     ///
-    /// The previous text always comes back, or the call fails with
+    /// For 5 s after the answer, a thread of this crate undoes copies that the application makes
+    /// late. It stops when the user works in that application or another program copies something,
+    /// because that content is theirs. It ends with the process.
+    ///
+    /// The previous text comes back, or the call fails with
     /// [`SelectionError::ClipboardNotRestored`]. So do images, copied files, HTML, RTF and the
     /// private formats of other applications. These do not:
     /// - metafiles, palettes, and formats that only their owner can draw or free;
@@ -177,7 +183,7 @@ impl std::error::Error for HotkeyError {}
 /// The selected text could not be read. Not selecting any text is not an error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelectionError {
-    /// The user kept the hotkey down. Copying then would type its letter over the selection.
+    /// The user kept the letter or a modifier down. Copying then could type over the selection.
     HotkeyHeld,
     /// Another program kept the clipboard locked.
     ClipboardBusy,
@@ -192,7 +198,7 @@ impl fmt::Display for SelectionError {
         match self {
             Self::HotkeyHeld => write!(
                 f,
-                "{HOTKEY} was held down for too long; tap it and try again"
+                "{HOTKEY} was held down for too long; release the keys and try again"
             ),
             Self::ClipboardBusy => {
                 f.write_str("another program is using the clipboard; try again in a moment")

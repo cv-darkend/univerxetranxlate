@@ -6,7 +6,10 @@
 #![cfg(windows)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -24,20 +27,26 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    SendInput, SetFocus, VIRTUAL_KEY, VK_LCONTROL, VK_LSHIFT, VK_Q,
+    SendInput, SetFocus, VIRTUAL_KEY, VK_C, VK_LCONTROL, VK_LSHIFT, VK_Q,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowRect,
-    GetWindowTextW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW, SendMessageW, SetCursorPos,
-    SetForegroundWindow, TranslateMessage, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetWindowTextW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW, PostThreadMessageW, SendMessageW,
+    SetCursorPos, SetForegroundWindow, TranslateMessage, WM_COPY, WM_KEYDOWN, WM_NULL,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::w;
 
 const OLD: &str = "lo que había copiado 以前 🙂";
 const SELECTED: &str = "selección 翻訳 مرحبا 🚀";
+const NEW: &str = "copied by another program";
 const EM_SETSEL: u32 = 0x00B1;
+
+/// How many milliseconds the text field takes to react to the next Ctrl+C.
+static COPY_DELAY: AtomicU64 = AtomicU64::new(0);
 
 static DESKTOP: Mutex<()> = Mutex::new(());
 
@@ -64,8 +73,7 @@ fn text(old: &str) -> Vec<(u32, Vec<u8>)> {
 struct ClipboardOwner(HWND);
 
 impl ClipboardOwner {
-    /// Opens the clipboard, which stays locked for everybody else until this is dropped.
-    fn open() -> Self {
+    fn new() -> Self {
         // SAFETY: the class exists in every process, and the other pointers may be null.
         let window = unsafe {
             CreateWindowExW(
@@ -84,29 +92,47 @@ impl ClipboardOwner {
             )
         };
         assert!(!window.is_null());
-        let owner = Self(window);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        // SAFETY: the window belongs to this thread.
-        while unsafe { OpenClipboard(window) } == 0 {
-            assert!(Instant::now() < deadline, "the clipboard stays locked");
-            thread::sleep(Duration::from_millis(10));
-        }
-        owner
+        Self(window)
     }
 }
 
 impl Drop for ClipboardOwner {
     fn drop(&mut self) {
-        // SAFETY: this thread opened the clipboard and created the window.
-        unsafe {
-            CloseClipboard();
-            DestroyWindow(self.0);
-        }
+        // SAFETY: this thread created the window.
+        unsafe { DestroyWindow(self.0) };
     }
 }
 
+/// The open clipboard, which stays locked for everybody else until this is dropped.
+struct Clipboard;
+
+impl Clipboard {
+    fn open(owner: HWND) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: the window is null or belongs to this thread.
+        while unsafe { OpenClipboard(owner) } == 0 {
+            assert!(Instant::now() < deadline, "the clipboard stays locked");
+            thread::sleep(Duration::from_millis(10));
+        }
+        Self
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        // SAFETY: this thread opened the clipboard.
+        unsafe { CloseClipboard() };
+    }
+}
+
+/// Copies without an owner window, so that nobody takes this process for the program that copied:
+/// it is also the process of the text field.
 fn set_clipboard(content: &[(u32, Vec<u8>)]) {
-    let _owner = ClipboardOwner::open();
+    copy_as(null_mut(), content);
+}
+
+fn copy_as(owner: HWND, content: &[(u32, Vec<u8>)]) {
+    let _clipboard = Clipboard::open(owner);
     // SAFETY: the clipboard is open.
     assert_ne!(unsafe { EmptyClipboard() }, 0);
     for (format, bytes) in content {
@@ -124,7 +150,7 @@ fn set_clipboard(content: &[(u32, Vec<u8>)]) {
 
 /// The content of one clipboard format, cut to `length` because Windows may round sizes up.
 fn clipboard_bytes(format: u32, length: usize) -> Option<Vec<u8>> {
-    let _owner = ClipboardOwner::open();
+    let _clipboard = Clipboard::open(null_mut());
     // SAFETY: the clipboard is open, so its memory stays valid; it is read within its size.
     unsafe {
         let memory = GetClipboardData(format);
@@ -275,6 +301,10 @@ fn run_text_field(
         // SAFETY: the message is a local that these calls fill in and read.
         unsafe {
             while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if message.message == WM_KEYDOWN && message.wParam == usize::from(VK_C) {
+                    let delay = COPY_DELAY.swap(0, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(delay));
+                }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -345,7 +375,7 @@ fn an_empty_clipboard_is_left_empty() {
     set_clipboard(&[]);
     let _field = TextField::new(SELECTED, true);
     assert_eq!(platform().selected_text(), Ok(Some(SELECTED.to_owned())));
-    let _owner = ClipboardOwner::open();
+    let _clipboard = Clipboard::open(null_mut());
     // SAFETY: the clipboard is open.
     assert_eq!(unsafe { EnumClipboardFormats(0) }, 0);
 }
@@ -363,14 +393,217 @@ fn nothing_selected_is_not_an_error_and_leaves_the_clipboard_alone() {
 }
 
 #[test]
-fn modifiers_that_the_user_holds_do_not_spoil_the_copy() {
+fn modifiers_that_the_user_holds_delay_the_copy_until_they_are_up() {
     let _desktop = desktop();
     set_clipboard(&text(OLD));
     let field = TextField::new(SELECTED, true);
-    let _held = Held::new(&[VK_LCONTROL, VK_LSHIFT]);
-    assert_eq!(platform().selected_text(), Ok(Some(SELECTED.to_owned())));
-    assert!(!is_down(VK_LCONTROL) && !is_down(VK_LSHIFT));
+    let held = Held::new(&[VK_LCONTROL, VK_LSHIFT]);
+    let before = sequence();
+    let capture = thread::spawn(|| platform().selected_text());
+    thread::sleep(Duration::from_millis(300));
+    assert!(is_down(VK_LCONTROL) && is_down(VK_LSHIFT));
+    assert_eq!(sequence(), before);
+    drop(held);
+    assert_eq!(capture.join().unwrap(), Ok(Some(SELECTED.to_owned())));
     assert_eq!(field.content(), SELECTED);
+    assert_clipboard_has(&text(OLD));
+}
+
+#[test]
+fn a_modifier_that_stays_down_is_reported_and_left_alone() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, true);
+    let before = sequence();
+    let _held = Held::new(&[VK_LCONTROL]);
+    assert_eq!(platform().selected_text(), Err(SelectionError::HotkeyHeld));
+    assert!(is_down(VK_LCONTROL));
+    assert_eq!(sequence(), before);
+}
+
+#[test]
+fn an_application_that_copies_late_does_not_cost_the_clipboard_text() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, true);
+    COPY_DELAY.store(900, Ordering::SeqCst);
+    assert_eq!(platform().selected_text(), Ok(None));
+    thread::sleep(Duration::from_millis(1_500));
+    assert_clipboard_has(&text(OLD));
+}
+
+#[test]
+fn a_second_capture_keeps_the_original_text_and_not_the_late_copy() {
+    let _desktop = desktop();
+    // The late copy arrives during the second capture, and just before it.
+    for pause in [0, 295] {
+        set_clipboard(&text(OLD));
+        let _field = TextField::new(SELECTED, true);
+        COPY_DELAY.store(900, Ordering::SeqCst);
+        assert_eq!(platform().selected_text(), Ok(None));
+        thread::sleep(Duration::from_millis(pause));
+        assert_eq!(platform().selected_text(), Ok(Some(SELECTED.to_owned())));
+        thread::sleep(Duration::from_millis(1_500));
+        assert_clipboard_has(&text(OLD));
+    }
+}
+
+#[test]
+fn an_application_that_copies_again_is_undone_again() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let field = TextField::new(SELECTED, true);
+    assert_eq!(platform().selected_text(), Ok(Some(SELECTED.to_owned())));
+    for _ in 0..2 {
+        let before = sequence();
+        // SAFETY: the message carries nothing, and the window's thread answers it.
+        unsafe { SendMessageW(field.window as HWND, WM_COPY, 0, 0) };
+        assert_ne!(sequence(), before);
+        thread::sleep(Duration::from_millis(300));
+        assert_clipboard_has(&text(OLD));
+    }
+}
+
+#[test]
+fn a_copy_that_the_user_makes_afterwards_is_kept() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, true);
+    assert_eq!(platform().selected_text(), Ok(Some(SELECTED.to_owned())));
+    let keys = Held::new(&[VK_LCONTROL, VK_C]);
+    thread::sleep(Duration::from_millis(100));
+    drop(keys);
+    thread::sleep(Duration::from_millis(500));
+    assert_clipboard_has(&text(SELECTED));
+}
+
+/// This executable again, as another program that copies [`NEW`] when told.
+struct OtherProgram {
+    process: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+}
+
+impl OtherProgram {
+    fn start() -> Self {
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "other_program", "--ignored", "--nocapture"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut other = Self {
+            input: process.stdin.take(),
+            output: BufReader::new(process.stdout.take().unwrap()),
+            process,
+        };
+        other.wait_for("ready");
+        other
+    }
+
+    fn copy(&mut self) {
+        self.input.as_mut().unwrap().write_all(b"copy\n").unwrap();
+        self.wait_for("copied");
+    }
+
+    fn wait_for(&mut self, answer: &str) {
+        let mut line = String::new();
+        while !line.contains(answer) {
+            line.clear();
+            assert_ne!(self.output.read_line(&mut line).unwrap(), 0, "it ended");
+        }
+    }
+}
+
+impl Drop for OtherProgram {
+    fn drop(&mut self) {
+        // The end of its input ends it.
+        drop(self.input.take());
+        let _ = self.process.wait();
+    }
+}
+
+#[test]
+#[ignore = "not a test: it is the program that OtherProgram starts"]
+fn other_program() {
+    let (order, orders) = mpsc::channel();
+    thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            order.send(line.unwrap()).unwrap();
+        }
+    });
+    let owner = ClipboardOwner::new();
+    println!("ready");
+    loop {
+        pump();
+        match orders.recv_timeout(Duration::from_millis(5)) {
+            Ok(_) => {
+                copy_as(owner.0, &text(NEW));
+                println!("copied");
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn pump() {
+    let mut message = MSG::default();
+    // SAFETY: the message is a local that these calls fill in and read.
+    unsafe {
+        while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+#[test]
+fn text_that_another_program_copies_meanwhile_is_neither_the_selection_nor_lost() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, false);
+    let mut other = OtherProgram::start();
+    let capture = thread::spawn(|| platform().selected_text());
+    thread::sleep(Duration::from_millis(300));
+    other.copy();
+    assert_eq!(capture.join().unwrap(), Ok(None));
+    assert_clipboard_has(&text(NEW));
+    thread::sleep(Duration::from_millis(300));
+    assert_clipboard_has(&text(NEW));
+}
+
+#[test]
+fn text_that_another_program_copies_afterwards_is_kept() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, true);
+    let mut other = OtherProgram::start();
+    assert_eq!(platform().selected_text(), Ok(Some(SELECTED.to_owned())));
+    other.copy();
+    thread::sleep(Duration::from_millis(300));
+    assert_clipboard_has(&text(NEW));
+}
+
+#[test]
+fn a_clipboard_owner_that_hangs_does_not_block_the_capture() {
+    let _desktop = desktop();
+    let owner = ClipboardOwner::new();
+    {
+        let _clipboard = Clipboard::open(owner.0);
+        // SAFETY: the clipboard is open. Null promises the text for when somebody asks for it,
+        // and this thread will not answer.
+        unsafe {
+            assert_ne!(EmptyClipboard(), 0);
+            SetClipboardData(CF_UNICODETEXT.into(), null_mut());
+        }
+    }
+    let _field = TextField::new(SELECTED, true);
+    let (answer, answered) = mpsc::channel();
+    thread::spawn(move || answer.send(platform().selected_text()));
+    assert_eq!(
+        answered.recv_timeout(Duration::from_millis(1_500)),
+        Ok(Err(SelectionError::ClipboardBusy))
+    );
 }
 
 #[test]
@@ -379,7 +612,7 @@ fn a_locked_clipboard_is_reported_and_nothing_is_copied() {
     set_clipboard(&text(OLD));
     let _field = TextField::new(SELECTED, true);
     let before = sequence();
-    let lock = ClipboardOwner::open();
+    let lock = Clipboard::open(null_mut());
     let result = thread::spawn(|| platform().selected_text()).join().unwrap();
     assert_eq!(result, Err(SelectionError::ClipboardBusy));
     drop(lock);
@@ -392,7 +625,7 @@ fn a_clipboard_locked_for_a_moment_does_not_matter() {
     let _desktop = desktop();
     set_clipboard(&text(OLD));
     let _field = TextField::new(SELECTED, true);
-    let lock = ClipboardOwner::open();
+    let lock = Clipboard::open(null_mut());
     let capture = thread::spawn(|| platform().selected_text());
     thread::sleep(Duration::from_millis(150));
     drop(lock);
@@ -455,8 +688,11 @@ fn a_press_can_drop_the_registration() {
 
 #[test]
 fn holding_the_hotkey_is_one_press() {
+    // Only Wine sets this variable, so on Windows the test always runs.
     if std::env::var_os("WINEHOMEDIR").is_some() {
-        eprintln!("NOT TESTED: Wine ignores MOD_NOREPEAT");
+        // Straight to the error output, because the macros stay silent when a test passes.
+        let _ = std::io::stderr()
+            .write_all(b"SKIPPED holding_the_hotkey_is_one_press: Wine ignores MOD_NOREPEAT\n");
         return;
     }
     let _desktop = desktop();
@@ -473,24 +709,101 @@ fn holding_the_hotkey_is_one_press() {
 }
 
 #[test]
-fn a_press_reads_the_selection_once_the_user_lets_the_key_go() {
+fn a_press_reads_the_selection_once_the_user_lets_every_key_go() {
     let _desktop = desktop();
     set_clipboard(&text(OLD));
     let field = TextField::new(SELECTED, true);
     let (registration, presses) = register();
     let _registration = registration.unwrap();
-    let _control = Held::new(&[VK_LCONTROL]);
+    let control = Held::new(&[VK_LCONTROL]);
     let letter = Held::new(&[VK_Q]);
     presses.recv_timeout(Duration::from_secs(5)).unwrap();
-    let start = Instant::now();
+    let before = sequence();
     let capture = thread::spawn(|| platform().selected_text());
-    thread::sleep(Duration::from_millis(300));
-    assert!(is_down(VK_LCONTROL), "a key was sent while Q was down");
+    thread::sleep(Duration::from_millis(200));
     drop(letter);
+    thread::sleep(Duration::from_millis(200));
+    assert!(is_down(VK_LCONTROL), "a key was sent while Ctrl was down");
+    assert_eq!(sequence(), before);
+    drop(control);
     assert_eq!(capture.join().unwrap(), Ok(Some(SELECTED.to_owned())));
-    assert!(start.elapsed() >= Duration::from_millis(300));
+    assert!(!is_down(VK_LCONTROL));
     assert_eq!(field.content(), SELECTED);
     assert_clipboard_has(&text(OLD));
+}
+
+#[test]
+fn a_second_press_with_ctrl_still_down_is_a_press_and_types_nothing() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let field = TextField::new(SELECTED, true);
+    let (registration, presses) = register();
+    let _registration = registration.unwrap();
+    let control = Held::new(&[VK_LCONTROL]);
+    drop(Held::new(&[VK_Q]));
+    presses.recv_timeout(Duration::from_secs(5)).unwrap();
+    let capture = thread::spawn(|| platform().selected_text());
+    thread::sleep(Duration::from_millis(200));
+    drop(Held::new(&[VK_Q]));
+    let second = presses.recv_timeout(Duration::from_secs(1));
+    drop(control);
+    assert_eq!(capture.join().unwrap(), Ok(Some(SELECTED.to_owned())));
+    assert_eq!(field.content(), SELECTED);
+    assert_eq!(second, Ok(()));
+    assert_clipboard_has(&text(OLD));
+}
+
+#[test]
+fn a_panic_in_a_press_does_not_lose_the_hotkey() {
+    let _desktop = desktop();
+    let (pressed, presses) = mpsc::channel();
+    let _registration = platform()
+        .register_hotkey(Box::new(move || {
+            pressed.send(()).unwrap();
+            panic!("on purpose");
+        }))
+        .unwrap();
+    for _ in 0..2 {
+        drop(Held::new(&[VK_LCONTROL, VK_Q]));
+        assert_eq!(presses.recv_timeout(Duration::from_secs(5)), Ok(()));
+    }
+    assert_eq!(register().0.err(), Some(HotkeyError::AlreadyOwned));
+}
+
+#[test]
+fn a_press_that_waits_is_dropped_with_the_registration() {
+    let _desktop = desktop();
+    let slot: Arc<Mutex<Option<HotkeyRegistration>>> = Arc::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (started, is_started) = mpsc::channel();
+    let (go_on, may_go_on) = mpsc::channel::<()>();
+    let (own, count) = (Arc::clone(&slot), Arc::clone(&calls));
+    let registration = platform().register_hotkey(Box::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        let _ = started.send(());
+        let _ = may_go_on.recv();
+        // Windows refuses messages once 10,000 wait. Wine takes them all.
+        for _ in 0..20_000 {
+            // SAFETY: the message goes to this thread and carries nothing.
+            if unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0) } == 0 {
+                break;
+            }
+        }
+        drop(own.lock().unwrap().take());
+    }));
+    *slot.lock().unwrap() = Some(registration.unwrap());
+    drop(Held::new(&[VK_LCONTROL, VK_Q]));
+    is_started.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(Held::new(&[VK_LCONTROL, VK_Q]));
+    thread::sleep(Duration::from_millis(100));
+    drop(go_on);
+    // The thread drops the closure, and with it the sender, when it ends.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_started.recv_timeout(Duration::from_millis(50)) != Err(RecvTimeoutError::Disconnected)
+    {
+        assert!(Instant::now() < deadline, "the thread goes on");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]

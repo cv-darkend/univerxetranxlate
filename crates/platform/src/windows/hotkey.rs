@@ -1,7 +1,9 @@
 //! The global hotkey: a thread that owns the registration and its message loop.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::null_mut;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -26,9 +28,11 @@ impl HotkeySource for Windows {
         on_press: Box<dyn FnMut() + Send>,
     ) -> Result<HotkeyRegistration, HotkeyError> {
         let (ready, is_ready) = mpsc::channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
         let thread = thread::Builder::new()
             .name("hotkey".to_owned())
-            .spawn(move || run(on_press, &ready))
+            .spawn(move || run(on_press, &ready, &stopped))
             .map_err(|error| {
                 let code = error.raw_os_error().unwrap_or_default().cast_unsigned();
                 HotkeyError::Os(OsError::new("CreateThread", code))
@@ -38,6 +42,7 @@ impl HotkeySource for Windows {
             .expect("the hotkey thread always reports before it ends")?;
         Ok(HotkeyRegistration::new(HotkeyThread {
             thread_id,
+            stop,
             thread: Some(thread),
         }))
     }
@@ -46,6 +51,7 @@ impl HotkeySource for Windows {
 /// Ends the thread, which unregisters the hotkey on its way out.
 struct HotkeyThread {
     thread_id: u32,
+    stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -54,7 +60,15 @@ impl Drop for HotkeyThread {
         let Some(thread) = self.thread.take() else {
             return;
         };
-        // Posting fails while the queue of the thread is full, and once the thread has ended.
+        // Presses that already wait must not arrive any more, so this does not go through the queue.
+        self.stop.store(true, Ordering::SeqCst);
+        // `on_press` itself may drop the registration. The thread stops when it returns, and a
+        // thread cannot wait for itself.
+        if thread.thread().id() == thread::current().id() {
+            return;
+        }
+        // The message only wakes the thread. Posting fails while its queue is full, which ends
+        // because the thread is reading it, and once the thread has ended.
         while !thread.is_finished() {
             // SAFETY: the message carries no pointers, and the open thread handle keeps the
             // identifier from being given to another thread.
@@ -63,11 +77,7 @@ impl Drop for HotkeyThread {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        // `on_press` itself may drop the registration, and a thread cannot wait for itself.
-        if thread.thread().id() != thread::current().id() {
-            // A panic of `on_press` was already reported by its own thread.
-            let _ = thread.join();
-        }
+        let _ = thread.join();
     }
 }
 
@@ -104,7 +114,11 @@ impl Drop for Registered {
     }
 }
 
-fn run(mut on_press: Box<dyn FnMut() + Send>, ready: &mpsc::Sender<Result<u32, HotkeyError>>) {
+fn run(
+    mut on_press: Box<dyn FnMut() + Send>,
+    ready: &mpsc::Sender<Result<u32, HotkeyError>>,
+    stopped: &AtomicBool,
+) {
     let mut message = MSG::default();
     // SAFETY: the message is a local. Looking for one creates the queue, so that a request to stop
     // cannot arrive before it exists.
@@ -120,10 +134,15 @@ fn run(mut on_press: Box<dyn FnMut() + Send>, ready: &mpsc::Sender<Result<u32, H
     // SAFETY: it takes nothing and only reads the identity of this thread.
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
 
+    // The check comes twice: a press may drop the registration, and presses may already wait when
+    // another thread drops it.
+    let stopped = || stopped.load(Ordering::SeqCst);
     // SAFETY: the message is a local. The result is 0 for WM_QUIT and -1 for an error.
-    while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
-        if message.message == WM_HOTKEY {
-            on_press();
+    while !stopped() && unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
+        if message.message == WM_HOTKEY && !stopped() {
+            // The panic hook has already reported a panic. The hotkey stays, because a registration
+            // that looks alive and does nothing would be worse.
+            let _ = catch_unwind(AssertUnwindSafe(&mut on_press));
         }
     }
 }
