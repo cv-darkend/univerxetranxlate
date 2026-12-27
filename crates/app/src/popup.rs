@@ -10,7 +10,7 @@ use gpui::{
 use univerxetranxlate_core::demo::{SAMPLES, Sample};
 
 use crate::direction::{paragraphs, right_to_left_rows};
-use crate::session::{Content, Focus};
+use crate::session::Content;
 
 actions!(popup, [Close]);
 
@@ -66,12 +66,12 @@ pub struct Popup {
     lines: Option<(Pixels, Vec<Line>)>,
     /// What the last use of the Copy button did.
     copied: Option<&'static str>,
-    focus: Focus,
     focus_handle: FocusHandle,
 }
 
 impl Popup {
-    /// `on_close` runs once the popup closes, for whatever reason.
+    /// `on_close` runs once the popup closes, for whatever reason. Whoever opens it also has to
+    /// close it when the user goes elsewhere.
     pub fn new(
         content: Content,
         copier: Copier,
@@ -82,20 +82,11 @@ impl Popup {
         cx.on_release(|_, _| on_close()).detach();
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        cx.observe_window_activation(window, |popup, window, _| {
-            if popup.focus.lost(window.is_window_active()) {
-                window.remove_window();
-            }
-        })
-        .detach();
-        let mut focus = Focus::default();
-        focus.lost(window.is_window_active());
         Self {
             content,
             copier,
             lines: None,
             copied: None,
-            focus,
             focus_handle,
         }
     }

@@ -36,12 +36,14 @@ pub trait Screen {
     ) -> impl Future<Output = R>;
 
     /// Opens a popup with the focus, next to the cursor if its monitor is known. `on_close` runs
-    /// once it closes, whoever closes it.
+    /// once it closes, whoever closes it. If `is_wanted` says no when it is ready, it stays hidden,
+    /// or on Wayland closes at once.
     fn open(
         &self,
         content: Content,
         monitor: Option<CursorMonitor>,
         on_close: impl FnOnce() + 'static,
+        is_wanted: impl Fn() -> bool,
     ) -> impl Future<Output = Result<Self::Popup, String>>;
 
     /// Replaces the content, unless the user has closed the popup.
@@ -132,7 +134,10 @@ impl<S: Screen> Session<S> {
                 }
             }
         };
-        let popup = self.screen.open(content, monitor, on_close).await?;
+        let popup = self
+            .screen
+            .open(content, monitor, on_close, &is_wanted)
+            .await?;
         if !is_wanted() {
             self.screen.close(popup).await;
             return Ok(());
@@ -210,19 +215,6 @@ pub async fn try_until<P: Future<Output = ()>>(
         }
     }
     false
-}
-
-/// Tells when a popup loses the focus. One that never had it cannot lose it.
-#[derive(Default)]
-pub struct Focus {
-    had: bool,
-}
-
-impl Focus {
-    /// Takes whether the popup has the focus now, and returns whether it has just lost it.
-    pub fn lost(&mut self, has_focus: bool) -> bool {
-        std::mem::replace(&mut self.had, has_focus) && !has_focus
-    }
 }
 
 /// Where a popup of this size, in logical pixels, goes on the monitor of the cursor.
@@ -362,6 +354,11 @@ mod tests {
         fn show_in_front(&self, _: isize) -> Result<bool, OsError> {
             unreachable!("only the screen shows windows")
         }
+
+        #[cfg(windows)]
+        fn foreground(&self, _: isize) -> univerxetranxlate_platform::Foreground {
+            unreachable!("only the screen looks at windows")
+        }
     }
 
     impl Translator for Fakes {
@@ -429,6 +426,7 @@ mod tests {
             content: Content,
             monitor: Option<CursorMonitor>,
             on_close: impl FnOnce() + 'static,
+            is_wanted: impl Fn() -> bool,
         ) -> Result<u32, String> {
             if self.cannot_open {
                 return Err("no window".to_owned());
@@ -436,7 +434,6 @@ mod tests {
             assert_eq!(monitor, Some(MONITOR));
             self.opened.borrow_mut().push(Some(Box::new(on_close)));
             let popup = self.opened.borrow().len() as u32;
-            self.log.add(format!("open {popup}: {content:?}"));
             // As with a real window, other presses can arrive before it is there.
             let mut opened = false;
             std::future::poll_fn(|_| match std::mem::replace(&mut opened, true) {
@@ -444,6 +441,9 @@ mod tests {
                 false => Poll::Pending,
             })
             .await;
+            if is_wanted() {
+                self.log.add(format!("open {popup}: {content:?}"));
+            }
             Ok(popup)
         }
 
@@ -738,8 +738,12 @@ mod tests {
         ui.press();
         ui.start_job(0).join().unwrap();
         ui.poll();
-        assert_eq!(ui.log.take(), ["capture", "open 1: Loading"]);
-        assert_eq!(ui.press(), ["close 1"]);
+        assert_eq!(ui.log.take(), ["capture"]);
+        assert_eq!(
+            ui.press(),
+            ["close 1"],
+            "it never shows, or the next capture could copy from it"
+        );
         assert_eq!(ui.waiting_jobs(), 1, "only the second capture");
     }
 
@@ -807,19 +811,10 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_focus_is_asked_for_again_until_it_is_given_but_not_forever() {
+    fn what_needs_a_moment_is_tried_again_but_not_forever() {
         assert_eq!(attempts(&[true]), (true, 1));
         assert_eq!(attempts(&[false, true]), (true, 2));
         assert_eq!(attempts(&[false, false, false]), (false, 3));
-    }
-
-    #[test]
-    fn only_a_popup_that_had_the_focus_can_lose_it() {
-        let mut focus = Focus::default();
-        assert!(!focus.lost(false), "it never had the focus");
-        assert!(!focus.lost(true));
-        assert!(!focus.lost(true));
-        assert!(focus.lost(false));
     }
 
     #[test]

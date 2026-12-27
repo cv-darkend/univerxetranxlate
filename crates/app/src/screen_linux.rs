@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, DisplayId, Pixels, Size, Task, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, px, size,
+    App, AppContext, AsyncApp, Bounds, Context, DisplayId, Pixels, Size, Task, Window,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, px, size,
 };
 use univerxetranxlate_platform::{CursorMonitor, PhysicalRect, Platform};
 use uuid::Uuid;
@@ -39,6 +39,7 @@ impl Screen for GpuiScreen {
         content: Content,
         monitor: Option<CursorMonitor>,
         on_close: impl FnOnce() + 'static,
+        is_wanted: impl Fn() -> bool,
     ) -> Result<WindowHandle<Popup>, String> {
         let screen = self.clone();
         let copier: Copier = Box::new(move |text| {
@@ -66,10 +67,19 @@ impl Screen for GpuiScreen {
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| {
-                cx.new(|cx| Popup::new(content, copier, on_close, window, cx))
+                cx.new(|cx| {
+                    close_without_focus(window, cx);
+                    Popup::new(content, copier, on_close, window, cx)
+                })
             })
         });
-        window.await.map_err(|error| format!("{error:#}"))
+        let popup = window.await.map_err(|error| format!("{error:#}"))?;
+        // It cannot stay hidden until this is known: GPUI draws it as soon as the desktop has
+        // accepted it. But this removes it at once, before the newer press opens its own.
+        if !is_wanted() {
+            let _ = popup.update(&mut self.cx.clone(), |_, window, _| window.remove_window());
+        }
+        Ok(popup)
     }
 
     fn show(&self, popup: WindowHandle<Popup>, content: Content) {
@@ -83,6 +93,31 @@ impl Screen for GpuiScreen {
         let pause = || self.cx.background_executor().timer(CLOSE_PAUSE);
         let is_gone = || popup.update(&mut cx, |_, _, _| ()).is_err();
         try_until(CLOSE_ATTEMPTS, pause, is_gone).await;
+    }
+}
+
+/// Closes the popup once another window gets the focus.
+fn close_without_focus(window: &mut Window, cx: &mut Context<Popup>) {
+    let mut focus = Focus::default();
+    focus.lost(window.is_window_active());
+    cx.observe_window_activation(window, move |_, window, _| {
+        if focus.lost(window.is_window_active()) {
+            window.remove_window();
+        }
+    })
+    .detach();
+}
+
+/// Tells when a popup loses the focus. One that never had it cannot lose it.
+#[derive(Default)]
+struct Focus {
+    had: bool,
+}
+
+impl Focus {
+    /// Takes whether the popup has the focus now, and returns whether it has just lost it.
+    fn lost(&mut self, has_focus: bool) -> bool {
+        std::mem::replace(&mut self.had, has_focus) && !has_focus
     }
 }
 
@@ -189,5 +224,14 @@ mod tests {
             // Its place counts from the corner of the monitor, not from the end of a panel.
             assert_eq!(layer.exclusive_zone, Some(px(-1.)));
         }
+    }
+
+    #[test]
+    fn only_a_popup_that_had_the_focus_can_lose_it() {
+        let mut focus = Focus::default();
+        assert!(!focus.lost(false), "it never had the focus");
+        assert!(!focus.lost(true));
+        assert!(!focus.lost(true));
+        assert!(focus.lost(false));
     }
 }

@@ -117,7 +117,8 @@ pub trait TextClipboard: Send + Sync {
 /// Finds the cursor and places windows. All coordinates are physical pixels of the virtual screen,
 /// whatever DPI awareness the process has; they are negative left of or above the main monitor.
 ///
-/// Placing windows is only for Windows. On Wayland a window says where it goes when it opens.
+/// What takes a window is only for Windows. On Wayland a window says where it goes when it opens, and
+/// only hears about its own focus.
 pub trait Desktop: Send + Sync {
     /// The cursor and the monitor it is on.
     ///
@@ -141,8 +142,29 @@ pub trait Desktop: Send + Sync {
     ///
     /// The result tells whether it got the focus, which Windows can deny while the user works in
     /// another application. `window` and the thread follow the rules of [`Desktop::set_window_rect`].
+    ///
+    /// If the user goes to a third window meanwhile, the focus stays there.
     #[cfg(windows)]
     fn show_in_front(&self, window: isize) -> Result<bool, OsError>;
+
+    /// Tells which window has the focus, compared with `window`, one of this process. It only
+    /// looks, and any thread can call it.
+    #[cfg(windows)]
+    fn foreground(&self, window: isize) -> Foreground;
+}
+
+/// Which window has the focus, as seen from one of this process.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Foreground {
+    /// That window itself.
+    This,
+    /// Another one, of any program, by its raw `HWND` value.
+    Other(isize),
+    /// None for the moment, as while the focus moves or the screen is locked.
+    Nobody,
+    /// That window does not exist any more.
+    Gone,
 }
 
 /// A point in physical pixels.

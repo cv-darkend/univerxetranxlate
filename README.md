@@ -9,7 +9,8 @@ text in any application, press a hotkey and read the translation in a small popu
 Early technical spike for x86_64: the hotkey, the translation and the popup work, without a tray
 icon, settings or an installer.
 
-- Windows: not yet tested by hand on a real PC.
+- Windows: automatic tests on a real Windows cover the popup, the clipboard and the hotkey. It is
+  not yet tested by hand with real applications.
 - Linux: made for KDE Plasma 6 on Wayland, and tested on a virtual one. Other Wayland desktops need
   the protocols `ext_data_control_manager_v1` and `zwlr_layer_shell_v1` and the `GlobalShortcuts`
   portal; the program says which one is missing. X11 is not supported.
@@ -25,8 +26,8 @@ open.
 2. A popup next to the cursor shows the translation, or why there is none. **Copy** puts the
    translation on the clipboard.
 3. Press Esc or click anywhere else to close the popup. Windows can refuse to give it the focus, for
-   example over a program that runs as administrator; then close it with its button, or click on it
-   first.
+   example over a program that runs as administrator. Then it closes when you go to another window;
+   to close it without leaving that program, use its button, or click on it and press Esc.
 
 To quit, press Ctrl+C in the console or close it. A Ctrl+C less than two seconds after a `Ctrl+Q`
 can be ignored, because the program may take it for its own; press it again.
@@ -55,7 +56,9 @@ use it for that.
 1. Select text in any application and press the hotkey.
 2. A popup next to the cursor shows the translation, or why there is none. **Copy** puts the
    translation on the clipboard.
-3. Press Esc or click in another window to close the popup.
+3. Press Esc or click in another window to close the popup. If you raised the focus stealing
+   prevention of Plasma above "Low", up to the strictest level, the popup opens without the focus:
+   use its button, or click on it first.
 
 To quit, press Ctrl+C in the terminal. What you copied from the popup leaves the clipboard then,
 unless a clipboard manager keeps it, as the one of Plasma does.
@@ -81,8 +84,8 @@ a log.
 ### Limits
 
 - MyMemory translates about 5000 characters a day without an account. Long text needs several
-  requests, one after another. Closing the popup or pressing `Ctrl+Q` again stops the ones that were
-  not sent yet.
+  requests, one after another. Closing the popup or pressing the hotkey again stops the ones that
+  were not sent yet.
 
 On Windows:
 

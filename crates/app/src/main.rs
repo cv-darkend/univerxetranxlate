@@ -7,6 +7,8 @@ mod popup;
 #[cfg_attr(target_os = "linux", path = "screen_linux.rs")]
 mod screen;
 mod session;
+#[cfg(windows)]
+mod watch;
 
 use std::process::ExitCode;
 
