@@ -1,15 +1,29 @@
 mod support;
 
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
-use support::{Server, http, refused, translated};
+use support::{
+    Received, Server, http, refused, start_tls, tls_handshake_with_certificate, translated,
+};
 use univerxetranxlate_core::mymemory::MyMemory;
 use univerxetranxlate_core::translate::{Language, TranslateError, Translator};
 
 const SECRET: &str = "Selected secret & 秘密";
+
+/// A server that gives the first response to its first request and "Hola" to the later ones.
+fn failing_once(first: impl Fn() -> String + Send + 'static) -> Server {
+    let requests = AtomicUsize::new(0);
+    Server::start(
+        move |_: &Received| match requests.fetch_add(1, Ordering::SeqCst) {
+            0 => first(),
+            _ => translated("Hola"),
+        },
+    )
+}
 
 /// Translates `SECRET` against a server that always gives this response.
 fn error_for(response: String) -> TranslateError {
@@ -264,6 +278,149 @@ fn an_unknown_target_language_is_named() {
         error.to_string(),
         "The translation service does not support the language \"xx\"."
     );
+}
+
+#[test]
+fn text_over_the_total_limit_makes_no_request() {
+    let server = Server::start(|request| translated(&request.q));
+    let translator = server.translator();
+    // Characters count, not bytes, and the whitespace around the text does not.
+    for longest in ["é ".repeat(1000), format!("\n{}\n", "é".repeat(2000))] {
+        let answer = translator.translate(&longest, &Language::default());
+        assert_eq!(answer, Ok(longest));
+    }
+    let blank = " ".repeat(2001);
+    let answer = translator.translate(&blank, &Language::default());
+    assert_eq!(answer, Ok(blank));
+
+    let requests = server.received().len();
+    let error = translator
+        .translate(&"é".repeat(2001), &Language::default())
+        .unwrap_err();
+    assert_eq!(error, TranslateError::TooLong { limit: 2000 });
+    assert_eq!(
+        error.to_string(),
+        "The text is too long to translate. The limit is 2000 characters."
+    );
+    assert_eq!(server.received().len(), requests);
+}
+
+#[test]
+fn a_piece_that_fails_for_a_moment_is_sent_once_more() {
+    let dropped = failing_once(String::new);
+    let unavailable = failing_once(|| http("503 Service Unavailable", ""));
+    let unavailable_inside = failing_once(|| refused(json!("500"), "SOMETHING WENT WRONG"));
+    for server in [dropped, unavailable, unavailable_inside] {
+        let answer = server.translator().translate("Hi", &Language::default());
+        assert_eq!(answer.as_deref(), Ok("Hola"));
+        let received = server.received();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0], received[1]);
+    }
+}
+
+#[test]
+fn a_piece_that_takes_too_long_is_sent_once_more() {
+    let server = failing_once(|| {
+        thread::sleep(Duration::from_millis(600));
+        translated("late")
+    });
+    let translator = MyMemory::with_endpoint(server.url(), Duration::from_millis(500));
+    let answer = translator.translate("Hi", &Language::default());
+    assert_eq!(answer.as_deref(), Ok("Hola"));
+    assert_eq!(server.received().len(), 2);
+}
+
+#[test]
+fn a_piece_is_never_sent_a_third_time() {
+    let server = Server::start(|request| {
+        if request.q.contains("last") {
+            http("502 Bad Gateway", "")
+        } else {
+            translated("ok")
+        }
+    });
+    let text = format!("{}The last one.", "A sentence. ".repeat(60));
+    let answer = server.translator().translate(&text, &Language::default());
+    assert_eq!(answer, Err(TranslateError::Status(502)));
+    let received = server.received();
+    assert_eq!(received.len(), 3);
+    assert_eq!(received[1], received[2]);
+}
+
+#[test]
+fn a_failure_that_would_repeat_is_not_sent_again() {
+    for (response, error) in [
+        (http("429 Too Many Requests", ""), TranslateError::Quota),
+        (
+            refused(json!(503), "MYMEMORY WARNING: YOU USED ALL"),
+            TranslateError::Quota,
+        ),
+        (http("404 Not Found", ""), TranslateError::Status(404)),
+        (http("302 Found", ""), TranslateError::Status(302)),
+        (refused(json!(403), "INVALID"), TranslateError::Status(403)),
+        (http("200 OK", "{"), TranslateError::MalformedResponse),
+        (
+            refused(json!(403), "PLEASE SELECT TWO DISTINCT LANGUAGES"),
+            TranslateError::SameLanguage,
+        ),
+    ] {
+        let server = Server::start(move |_| response.clone());
+        let answer = server.translator().translate("Hi", &Language::default());
+        assert_eq!(answer, Err(error.clone()));
+        assert_eq!(server.received().len(), 1, "for {error:?}");
+    }
+}
+
+#[test]
+fn one_deadline_covers_every_piece() {
+    let server = Server::start(|_| {
+        thread::sleep(Duration::from_millis(100));
+        translated("ok")
+    });
+    let translator = server
+        .translator()
+        .with_deadline(Duration::from_millis(250));
+    // Four pieces, each one faster than the deadline.
+    let answer = translator.translate(&"a".repeat(2000), &Language::default());
+    assert_eq!(answer, Err(TranslateError::Timeout));
+    assert!(server.received().len() < 4);
+}
+
+#[test]
+fn the_deadline_also_covers_the_second_try() {
+    let server = Server::start(|_| {
+        thread::sleep(Duration::from_secs(3));
+        translated("late")
+    });
+    let translator = MyMemory::with_endpoint(server.url(), Duration::from_millis(400))
+        .with_deadline(Duration::from_millis(500));
+    let start = Instant::now();
+    let answer = translator.translate("Hi", &Language::default());
+    assert_eq!(answer, Err(TranslateError::Timeout));
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(490), "no second try");
+    assert!(elapsed < Duration::from_millis(790), "took {elapsed:?}");
+}
+
+#[test]
+fn a_connection_that_is_not_secure_is_explained_and_not_tried_again() {
+    let not_tls = http("200 OK", SECRET).into_bytes();
+    let bad_certificate = tls_handshake_with_certificate(b"not a certificate");
+    for answer in [not_tls, bad_certificate] {
+        let (url, connections) = start_tls(answer);
+        let translator = MyMemory::with_endpoint(&url, Duration::from_secs(10));
+        let error = translator
+            .translate(SECRET, &Language::default())
+            .unwrap_err();
+        assert_eq!(error, TranslateError::Tls);
+        assert_eq!(
+            error.to_string(),
+            "Could not make a secure connection to the translation service. Check this \
+             computer's date and time, and its antivirus or proxy."
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]
