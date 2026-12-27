@@ -3,17 +3,19 @@
 //! Ctrl+C is a request that the application answers whenever it wants, and the clipboard has a
 //! single content for everybody. So each content is attributed to the program that put it there:
 //!
-//! - **The application that got the Ctrl+C**, recognized by its processes: that is the selection.
-//!   It is undone, also when it comes after the answer; a [`Guard`] waits for it.
+//! - **The application that got the Ctrl+C**, recognized by its executable files: that is the
+//!   selection. It is undone, also when it comes after the answer; a [`Guard`] waits for it.
 //! - **The application of an earlier capture** whose copy comes late: undone and ignored.
 //! - **Nobody.** Some applications copy without a window, and Windows then does not say who it was.
 //!   While the capture waits for the copy it counts as the selection, unless it carries the mark
 //!   that password managers use. Afterwards it is undone only if it is the selection once more.
-//! - **Any other program**: neither the selection nor touched. It is what the user has now.
+//! - **Any other program**: neither the selection nor touched. It is what the user has now, and
+//!   from then on what is guarded. An application that lets an unrelated program copy for it is
+//!   not recognized: the answer is that no text was selected, and the copy stays.
 
 use std::time::Duration;
 
-use crate::{OsError, SelectionError};
+use crate::{CopyTextError, OsError, SelectionError};
 
 /// How long the application may take to put the selection on the clipboard.
 const COPY_TIMEOUT: Duration = Duration::from_millis(600);
@@ -52,11 +54,12 @@ pub(crate) trait CaptureSystem {
 
     /// The letter of the hotkey or any modifier is physically down.
     fn keys_are_down(&mut self) -> bool;
-    /// The user is pressing a key or a mouse button, other than the hotkey and Esc, and one of
-    /// these processes gets it.
-    fn user_acts_on(&mut self, processes: &[u32]) -> bool;
-    /// The processes of the application that has the focus.
-    fn foreground(&mut self) -> Vec<u32>;
+    /// The programs that get what the user presses: any key or mouse button, except the hotkey and
+    /// Esc, that is down or was pressed since the last look or [`Self::send_copy`].
+    fn user_input(&mut self) -> Vec<String>;
+    /// The programs of the application that has the focus. `None` if there is none, or if Windows
+    /// does not let it get our keys.
+    fn target(&mut self) -> Option<Vec<String>>;
     fn release_modifiers(&mut self) -> Result<(), OsError>;
     fn send_copy(&mut self) -> Result<(), OsError>;
     /// A number that changes whenever the clipboard does.
@@ -72,8 +75,8 @@ pub(crate) trait OpenClipboard {
     type Snapshot;
 
     fn sequence(&self) -> u32;
-    /// The process that put the content there, if it did so with a window that still exists.
-    fn owner(&self) -> Option<u32>;
+    /// The program that put the content there, if it did so with a window that still exists.
+    fn owner(&self) -> Option<String>;
     /// The content asks not to be read by programs that watch the clipboard.
     fn is_private(&self) -> bool;
     fn text(&self) -> Result<Option<String>, OsError>;
@@ -88,10 +91,10 @@ pub(crate) struct Guard<T> {
     snapshot: T,
     /// The sequence number while the clipboard has that content.
     clean: u32,
-    /// The processes of the application that got the Ctrl+C.
-    targets: Vec<u32>,
+    /// The programs of the application that got the Ctrl+C.
+    targets: Vec<String>,
     /// Those of earlier captures, whose copy may still come.
-    earlier: Vec<u32>,
+    earlier: Vec<String>,
     /// The sequence number of the application's copy.
     copied: Option<u32>,
     /// The sequence number of a change that came before the user did anything.
@@ -104,7 +107,7 @@ pub(crate) struct Guard<T> {
 enum State {
     /// The clipboard has the user's content.
     Clean,
-    /// The user or another program has changed the clipboard, or is about to.
+    /// There is nothing to guard any more: the user may be copying in the application.
     Ended,
 }
 
@@ -138,7 +141,11 @@ pub(crate) fn capture<S: CaptureSystem>(
             *guard = None;
         }
     }
-    let targets = system.foreground();
+    // Without our keys there is no copy to wait for. The user may copy by hand instead, and Windows
+    // hides those keys from us too, so nothing would tell that copy from a late one.
+    let Some(targets) = system.target() else {
+        return Ok(None);
+    };
     let mut current = match guard.take() {
         Some(earlier) => earlier.renew(targets),
         None => remember(system, targets)?,
@@ -163,6 +170,31 @@ pub(crate) fn capture<S: CaptureSystem>(
     }
 }
 
+/// Makes `content` what the user has copied, and ends the guard of the previous one.
+pub(crate) fn copy<S: CaptureSystem>(
+    system: &mut S,
+    guard: &mut Option<Guard<S::Snapshot>>,
+    content: &S::Snapshot,
+) -> Result<(), CopyTextError> {
+    let copied = retry(system, READ_TIMEOUT, is_busy, |s| {
+        let replaced = s.open()?.replace(content);
+        match guard {
+            // What a failure leaves there is not the user's.
+            Some(guard) => guard.settle(s, replaced)?,
+            None => drop(replaced?),
+        }
+        Ok(())
+    });
+    match copied {
+        Ok(()) => {
+            *guard = None;
+            Ok(())
+        }
+        Err(Fault::Busy) => Err(CopyTextError::ClipboardBusy),
+        Err(Fault::Failed(error)) => Err(CopyTextError::Os(error)),
+    }
+}
+
 /// Undoes a copy that came after the answer. Returns whether the guard is still needed.
 pub(crate) fn tend<S: CaptureSystem>(system: &mut S, guard: &mut Guard<S::Snapshot>) -> bool {
     match watch(system, guard) {
@@ -174,7 +206,7 @@ pub(crate) fn tend<S: CaptureSystem>(system: &mut S, guard: &mut Guard<S::Snapsh
 }
 
 impl<T> Guard<T> {
-    fn new(snapshot: T, clean: u32, targets: Vec<u32>) -> Self {
+    fn new(snapshot: T, clean: u32, targets: Vec<String>) -> Self {
         Self {
             snapshot,
             clean,
@@ -188,15 +220,27 @@ impl<T> Guard<T> {
     }
 
     /// The same content for a new capture.
-    fn renew(self, targets: Vec<u32>) -> Self {
+    fn renew(self, targets: Vec<String>) -> Self {
         let mut earlier = self.earlier;
         earlier.extend(self.targets);
-        earlier.sort_unstable();
+        earlier.sort();
         earlier.dedup();
         Self {
             earlier,
             ..Self::new(self.snapshot, self.clean, targets)
         }
+    }
+
+    /// Another program copied this, and now it is what the user has.
+    fn adopt(&mut self, snapshot: T, sequence: u32) {
+        self.snapshot = snapshot;
+        self.clean = sequence;
+        self.noticed = None;
+    }
+
+    /// The program is part of an application that got a Ctrl+C.
+    fn sent_to(&self, program: &String) -> bool {
+        self.targets.contains(program) || self.earlier.contains(program)
     }
 
     /// Records the result of a restore.
@@ -222,7 +266,7 @@ impl<T> Guard<T> {
     /// The content is there because of a capture: the application copied it.
     fn is_copy<C: OpenClipboard>(&self, clipboard: &C) -> Result<bool, OsError> {
         if let Some(owner) = clipboard.owner() {
-            return Ok(self.targets.contains(&owner) || self.earlier.contains(&owner));
+            return Ok(self.sent_to(&owner));
         }
         Ok(self.copied == Some(clipboard.sequence())
             || (self.selection.is_some() && clipboard.text()? == self.selection))
@@ -233,7 +277,7 @@ impl<T> Guard<T> {
 /// during the copy would later be replaced with older content.
 fn remember<S: CaptureSystem>(
     system: &mut S,
-    targets: Vec<u32>,
+    targets: Vec<String>,
 ) -> Result<Guard<S::Snapshot>, SelectionError> {
     let (snapshot, sequence) = retry(system, READ_TIMEOUT, is_busy, |s| {
         let clipboard = s.open()?;
@@ -306,19 +350,22 @@ fn examine<S: CaptureSystem>(
         guard.settle(system, restored)?;
         Ok((guard.clean, None))
     } else {
-        guard.snapshot = clipboard.snapshot()?;
-        guard.clean = clipboard.sequence();
+        guard.adopt(clipboard.snapshot()?, clipboard.sequence());
         Ok((guard.clean, None))
     }
 }
 
-/// Puts the user's content back if a copy of the application has replaced it.
+/// Puts the user's content back if a copy of the application has replaced it. Content of another
+/// program takes its place.
 fn watch<S: CaptureSystem>(system: &mut S, guard: &mut Guard<S::Snapshot>) -> Result<State, Fault> {
     let sequence = system.sequence();
     // Once the user works in the application, its next copy may be theirs. Nothing tells the two
     // apart, so a copy that comes then stays.
     if guard.noticed != Some(sequence)
-        && (system.user_acts_on(&guard.targets) || system.user_acts_on(&guard.earlier))
+        && system
+            .user_input()
+            .iter()
+            .any(|program| guard.sent_to(program))
     {
         return Ok(State::Ended);
     }
@@ -331,7 +378,14 @@ fn watch<S: CaptureSystem>(system: &mut S, guard: &mut Guard<S::Snapshot>) -> Re
         return Err(Fault::Busy);
     }
     if !guard.is_copy(&clipboard)? {
-        return Ok(State::Ended);
+        return Ok(match clipboard.snapshot() {
+            Ok(snapshot) => {
+                guard.adopt(snapshot, clipboard.sequence());
+                State::Clean
+            }
+            // It is still theirs, but it cannot be put back.
+            Err(_) => State::Ended,
+        });
     }
     let restored = clipboard.replace(&guard.snapshot);
     guard.settle(system, restored)?;
@@ -379,12 +433,13 @@ mod tests {
         code: 7,
     };
 
-    /// The application under test has two processes.
-    const APP: Option<u32> = Some(11);
-    const APP_CHILD: Option<u32> = Some(12);
-    const SECOND_APP: Option<u32> = Some(20);
-    const OTHER: Option<u32> = Some(30);
-    const NOBODY: Option<u32> = None;
+    type Owner = Option<&'static str>;
+    /// The application under test has two programs.
+    const APP: Owner = Some("app.exe");
+    const APP_CHILD: Owner = Some("app-browser.exe");
+    const SECOND_APP: Owner = Some("second.exe");
+    const OTHER: Owner = Some("other.exe");
+    const NOBODY: Owner = None;
 
     const START: Duration = Duration::from_secs(5);
 
@@ -411,13 +466,14 @@ mod tests {
         now: Duration,
         steps: Vec<Step>,
         clipboard: Content,
-        owner: Option<u32>,
+        owner: Owner,
         sequence: u32,
         /// Changes to come: when, what, and who makes them.
-        changes: Vec<(Duration, Content, Option<u32>)>,
+        changes: Vec<(Duration, Content, Owner)>,
         /// What the focused application does on Ctrl+C, with times relative to it.
-        copies: Vec<(u64, Content, Option<u32>)>,
-        foreground: Vec<u32>,
+        copies: Vec<(u64, Content, Owner)>,
+        /// The programs that get the keys, or none that takes ours.
+        focused: Option<&'static [Owner]>,
         keys_down_until: Duration,
         /// When the user presses other keys in the focused application.
         user_acts: Range<Duration>,
@@ -444,7 +500,7 @@ mod tests {
         START + ms(range.start)..START + ms(range.end)
     }
 
-    fn fake(copies: &[(u64, Content, Option<u32>)]) -> Fake {
+    fn fake(copies: &[(u64, Content, Owner)]) -> Fake {
         Fake {
             now: START,
             steps: vec![],
@@ -453,7 +509,7 @@ mod tests {
             sequence: 40,
             changes: vec![],
             copies: copies.to_vec(),
-            foreground: vec![11, 12],
+            focused: Some(&[APP, APP_CHILD]),
             keys_down_until: Duration::ZERO,
             user_acts: at(0..0),
             locked: at(0..0),
@@ -475,7 +531,7 @@ mod tests {
     type FakeGuard = Option<Guard<Content>>;
 
     impl Fake {
-        fn set(&mut self, content: Content, owner: Option<u32>) {
+        fn set(&mut self, content: Content, owner: Owner) {
             self.clipboard = content;
             self.owner = owner;
             self.sequence += 1;
@@ -489,7 +545,7 @@ mod tests {
             self.steps.iter().filter(|s| **s == step).count()
         }
 
-        fn change_at(&mut self, millis: u64, content: Content, owner: Option<u32>) {
+        fn change_at(&mut self, millis: u64, content: Content, owner: Owner) {
             self.changes.push((START + ms(millis), content, owner));
             self.sleep(Duration::ZERO);
         }
@@ -526,12 +582,17 @@ mod tests {
             self.elapsed() < self.keys_down_until
         }
 
-        fn user_acts_on(&mut self, processes: &[u32]) -> bool {
-            self.user_acts.contains(&self.now) && processes.contains(&self.foreground[0])
+        fn user_input(&mut self) -> Vec<String> {
+            if self.user_acts.contains(&self.now) {
+                self.target().unwrap_or_default()
+            } else {
+                vec![]
+            }
         }
 
-        fn foreground(&mut self) -> Vec<u32> {
-            self.foreground.clone()
+        fn target(&mut self) -> Option<Vec<String>> {
+            let owned = |owner: &Owner| owner.unwrap().to_owned();
+            Some(self.focused?.iter().map(owned).collect())
         }
 
         fn release_modifiers(&mut self) -> Result<(), OsError> {
@@ -582,8 +643,8 @@ mod tests {
             self.0.borrow().sequence
         }
 
-        fn owner(&self) -> Option<u32> {
-            self.0.borrow().owner
+        fn owner(&self) -> Option<String> {
+            self.0.borrow().owner.map(str::to_owned)
         }
 
         fn is_private(&self) -> bool {
@@ -719,7 +780,7 @@ mod tests {
         let mut system = copying_at(900);
         let mut guard = None;
         assert_eq!(capture(&mut system, &mut guard), Ok(None));
-        system.foreground = vec![20];
+        system.focused = Some(&[SECOND_APP]);
         system.copies = vec![(500, Content::Text("second selection"), SECOND_APP)];
         assert_eq!(
             capture(&mut system, &mut guard),
@@ -771,6 +832,86 @@ mod tests {
     }
 
     #[test]
+    fn a_late_copy_after_a_copy_of_another_program_does_not_cost_that_one() {
+        let mut system = copying_at(900);
+        system.change_at(700, Content::Text(NEW), OTHER);
+        assert_eq!(system.run(), Ok(None));
+        system.sleep(ms(1_000));
+        assert_eq!(system.clipboard, Content::Text(NEW));
+
+        // The user can still copy in the application afterwards.
+        let mut system = copying_at(10);
+        system.change_at(700, Content::Text(NEW), OTHER);
+        system.user_acts = at(900..910);
+        system.change_at(910, Content::Text("copied by hand"), APP);
+        assert_eq!(system.run(), selected());
+        assert_eq!(system.clipboard, Content::Text("copied by hand"));
+    }
+
+    #[test]
+    fn a_copy_of_another_program_that_cannot_be_read_ends_the_guard() {
+        let mut system = copying_at(10);
+        let mut guard = None;
+        assert_eq!(capture(&mut system, &mut guard), selected());
+        system.change_at(700, Content::Text(NEW), OTHER);
+        system.sleep(ms(700));
+        system.snapshot_error = true;
+        assert!(!tend(&mut system, guard.as_mut().unwrap()));
+        assert_eq!(system.clipboard, Content::Text(NEW));
+    }
+
+    #[test]
+    fn an_application_that_cannot_get_our_keys_gets_none_and_leaves_no_guard() {
+        let mut system = copying_at(10);
+        system.focused = None;
+        let mut guard = None;
+        assert_eq!(capture(&mut system, &mut guard), Ok(None));
+        assert!(guard.is_none());
+        assert_eq!(system.elapsed(), ms(0));
+        assert_eq!(system.steps, []);
+    }
+
+    #[test]
+    fn a_copy_of_ours_stays_even_if_it_is_the_selection() {
+        for guarded in [false, true] {
+            let mut system = copying_at(10);
+            let mut guard = None;
+            if guarded {
+                assert_eq!(capture(&mut system, &mut guard), selected());
+            }
+            let ours = Content::Text(SELECTED);
+            system.locked = system.now..system.now + ms(200);
+            assert_eq!(copy(&mut system, &mut guard, &ours), Ok(()));
+            assert!(guard.is_none());
+            assert_eq!(system.clipboard, ours);
+        }
+    }
+
+    #[test]
+    fn a_failed_copy_of_ours_changes_nothing() {
+        let ours = Content::Text("translation");
+        let mut system = copying_at(900);
+        let mut guard = None;
+        assert_eq!(capture(&mut system, &mut guard), Ok(None));
+        let start = system.now;
+        system.locked = start..start + ms(700);
+        assert_eq!(
+            copy(&mut system, &mut guard, &ours),
+            Err(CopyTextError::ClipboardBusy)
+        );
+        assert!(system.now - start <= ms(500));
+        system.failing_restores = 1;
+        system.sleep(ms(210));
+        assert_eq!(
+            copy(&mut system, &mut guard, &ours),
+            Err(CopyTextError::Os(ERROR))
+        );
+        // The guard still protects what the user had.
+        system.let_the_guard_end(&mut guard);
+        assert_eq!(system.clipboard, Content::Text(OLD));
+    }
+
+    #[test]
     fn a_later_copy_without_owner_is_kept_unless_it_is_the_selection() {
         let mut system = copying_at(10);
         system.change_at(800, Content::Text(NEW), NOBODY);
@@ -804,7 +945,7 @@ mod tests {
         let mut system = copying_at(900);
         let mut guard = None;
         assert_eq!(capture(&mut system, &mut guard), Ok(None));
-        system.foreground = vec![20];
+        system.focused = Some(&[SECOND_APP]);
         system.user_acts = at(700..760);
         system.let_the_guard_end(&mut guard);
         assert_eq!(system.clipboard, Content::Text(OLD));
@@ -957,7 +1098,8 @@ mod tests {
         assert_eq!(system.steps, []);
         assert_eq!(
             SelectionError::HotkeyHeld.to_string(),
-            "Ctrl+Q was held down for too long; release the keys and try again"
+            "Ctrl+Q was held down for too long; release the keys and try again. If you are not \
+             holding any, press and release Ctrl, Shift, Alt and Windows first"
         );
     }
 

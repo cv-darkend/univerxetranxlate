@@ -20,9 +20,9 @@ mod windows;
 pub const HOTKEY: &str = "Ctrl+Q";
 
 /// Everything this crate offers, for [`native`].
-pub trait Platform: HotkeySource + SelectionSource + Desktop {}
+pub trait Platform: HotkeySource + SelectionSource + TextClipboard + Desktop {}
 
-impl<T: HotkeySource + SelectionSource + Desktop> Platform for T {}
+impl<T: HotkeySource + SelectionSource + TextClipboard + Desktop> Platform for T {}
 
 /// Registers the global hotkey.
 pub trait HotkeySource: Send + Sync {
@@ -42,8 +42,10 @@ pub trait SelectionSource: Send + Sync {
     /// Copies the selected text through the clipboard and puts the clipboard back.
     ///
     /// `Ok(None)` means that no text was selected. It is also the result when the application does
-    /// not react to Ctrl+C, as elevated windows do not. The text is returned as it was copied,
-    /// surrounding whitespace included.
+    /// not react to Ctrl+C or lets an unrelated program copy for it, whose copy then stays on the
+    /// clipboard, and when nothing is sent because the application runs with more rights than this
+    /// process, as administrator for example. The text is returned as it was copied, surrounding
+    /// whitespace included.
     ///
     /// Call it before showing any window, because the focused application gets the Ctrl+C. Never
     /// call it on the UI thread, because it blocks: up to 2 s until the user has released every
@@ -53,8 +55,9 @@ pub trait SelectionSource: Send + Sync {
     /// Simultaneous calls run one after the other.
     ///
     /// For 5 s after the answer, a thread of this crate undoes copies that the application makes
-    /// late. It stops when the user works in that application or another program copies something,
-    /// because that content is theirs. It ends with the process.
+    /// late. It stops when the user works in that application, because the next copy may be theirs.
+    /// What other programs copy meanwhile stays; this program copies with
+    /// [`TextClipboard::copy_text`]. The thread ends with the process.
     ///
     /// The previous text comes back, or the call fails with
     /// [`SelectionError::ClipboardNotRestored`]. So do images, copied files, HTML, RTF and the
@@ -63,6 +66,19 @@ pub trait SelectionSource: Send + Sync {
     /// - the link to the application that copied, so pasting a live OLE object pastes its content;
     /// - content that is not a block of memory, such as files inside an archive or a remote session.
     fn selected_text(&self) -> Result<Option<String>, SelectionError>;
+}
+
+/// Puts text of this program on the clipboard.
+pub trait TextClipboard: Send + Sync {
+    /// Replaces the clipboard content with `text`, as the user's own copy.
+    ///
+    /// Copy with this and not in another way while [`SelectionSource`] is in use: after a capture,
+    /// a copy that equals the selection could otherwise be taken for a late copy of the application
+    /// and undone.
+    ///
+    /// It waits for a running capture to end, and up to about 0.8 s for other programs that keep
+    /// the clipboard locked, so do not call it on the UI thread.
+    fn copy_text(&self, text: &str) -> Result<(), CopyTextError>;
 }
 
 /// Finds the cursor and places windows. All coordinates are physical pixels of the virtual screen,
@@ -198,7 +214,8 @@ impl fmt::Display for SelectionError {
         match self {
             Self::HotkeyHeld => write!(
                 f,
-                "{HOTKEY} was held down for too long; release the keys and try again"
+                "{HOTKEY} was held down for too long; release the keys and try again. If you are \
+                 not holding any, press and release Ctrl, Shift, Alt and Windows first"
             ),
             Self::ClipboardBusy => {
                 f.write_str("another program is using the clipboard; try again in a moment")
@@ -215,6 +232,28 @@ impl fmt::Display for SelectionError {
 }
 
 impl std::error::Error for SelectionError {}
+
+/// The text could not be put on the clipboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyTextError {
+    /// Another program kept the clipboard locked. Its content has not changed.
+    ClipboardBusy,
+    /// The earlier content may be gone too.
+    Os(OsError),
+}
+
+impl fmt::Display for CopyTextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ClipboardBusy => {
+                f.write_str("another program is using the clipboard; try again in a moment")
+            }
+            Self::Os(error) => write!(f, "the text could not be copied: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for CopyTextError {}
 
 /// The operating system has no integration yet.
 #[derive(Clone, Debug, PartialEq, Eq)]

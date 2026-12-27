@@ -34,9 +34,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::{BOOL, PCWSTR};
 use windows_sys::w;
 
+use super::process::{gets_our_keys, program_of};
 use super::{Windows, last_error};
-use crate::capture::{self, CaptureSystem, Fault, Guard, POLL, capture, tend, wait_for_keys};
-use crate::{OsError, SelectionError, SelectionSource};
+use crate::capture::{self, CaptureSystem, Fault, Guard, POLL, capture, copy, tend, wait_for_keys};
+use crate::{CopyTextError, OsError, SelectionError, SelectionSource, TextClipboard};
 
 const TEXT: u32 = CF_UNICODETEXT as u32;
 
@@ -89,6 +90,14 @@ impl SelectionSource for Windows {
     }
 }
 
+impl TextClipboard for Windows {
+    fn copy_text(&self, text: &str) -> Result<(), CopyTextError> {
+        let units = text.encode_utf16().chain([0]);
+        let content = Snapshot(vec![(TEXT, units.flat_map(u16::to_le_bytes).collect())]);
+        copy(&mut Session, &mut lock(&GUARDED).guard, &content)
+    }
+}
+
 /// Undoes late copies until the guard ends or a new capture takes it over.
 fn keep_clipboard(own: u64) {
     loop {
@@ -128,22 +137,18 @@ impl CaptureSystem for Session {
         is_down(VK_Q) || MODIFIERS.into_iter().any(is_down)
     }
 
-    fn user_acts_on(&mut self, processes: &[u32]) -> bool {
-        // From the space bar to Z are the arrows, Insert, Delete, digits and letters.
-        [VK_LBUTTON, VK_RBUTTON, VK_RETURN]
-            .into_iter()
-            .chain(VK_SPACE..=VK_Z)
-            .any(|key| key != VK_Q && is_down(key))
-            && self
-                .foreground()
-                .iter()
-                .any(|process| processes.contains(process))
+    fn user_input(&mut self) -> Vec<String> {
+        if keys_pressed() {
+            self.target().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
     }
 
-    /// The process of the focused window and those of the windows inside it. A packaged
-    /// application has its window inside one of ApplicationFrameHost.exe, and an embedded browser
-    /// has its own process.
-    fn foreground(&mut self) -> Vec<u32> {
+    /// The program of the focused window and those of the windows inside it. A packaged application
+    /// has its window inside one of ApplicationFrameHost.exe, and an embedded browser has its own
+    /// process.
+    fn target(&mut self) -> Option<Vec<String>> {
         unsafe extern "system" fn add(window: HWND, processes: LPARAM) -> BOOL {
             // SAFETY: it is the vector below, which nobody else uses during the enumeration.
             let processes = unsafe { &mut *(processes as *mut Vec<u32>) };
@@ -154,14 +159,15 @@ impl CaptureSystem for Session {
         // SAFETY: it takes nothing. The window is null while the focus changes.
         let window = unsafe { GetForegroundWindow() };
         if window.is_null() {
-            return Vec::new();
+            return None;
         }
-        let mut processes = Vec::from_iter(process_of(window));
+        let process = process_of(window).filter(|process| gets_our_keys(*process))?;
+        let mut processes = vec![process];
         // SAFETY: `add` only runs during this call, while the vector is alive.
         unsafe { EnumChildWindows(window, Some(add), &raw mut processes as LPARAM) };
         processes.sort_unstable();
         processes.dedup();
-        processes
+        Some(processes.into_iter().map(program_of).collect())
     }
 
     /// The user holds none, or [`wait_for_keys`] would not have ended. This is for one pressed in
@@ -189,6 +195,8 @@ impl CaptureSystem for Session {
                 key_event(VK_LCONTROL, KEYEVENTF_KEYUP),
             ]);
         }
+        // Forgets our own C and what the user pressed before.
+        keys_pressed();
         sent
     }
 
@@ -359,8 +367,8 @@ impl capture::OpenClipboard for Clipboard {
         sequence()
     }
 
-    fn owner(&self) -> Option<u32> {
-        process_of(owner_window())
+    fn owner(&self) -> Option<String> {
+        process_of(owner_window()).map(program_of)
     }
 
     fn is_private(&self) -> bool {
@@ -526,6 +534,25 @@ impl Drop for GlobalMemory {
         // SAFETY: the block is still ours, because giving it to the clipboard forgets this value.
         unsafe { GlobalFree(self.0) };
     }
+}
+
+/// The user pressed something since the last call, or holds it, that could make an application copy:
+/// a mouse button, Enter, or a key from the space bar to Z, which are the arrows, Insert, Delete,
+/// digits and letters. The letter of the hotkey does not count.
+fn keys_pressed() -> bool {
+    let mut pressed = false;
+    for key in [VK_LBUTTON, VK_RBUTTON, VK_RETURN]
+        .into_iter()
+        .chain(VK_SPACE..=VK_Z)
+    {
+        // Every key is looked at, because that is what makes Windows forget the press. The top bit
+        // means "down" and the lowest one "pressed since the last look", also by injected input
+        // too short to be seen while down.
+        // SAFETY: it takes a number and only reads the state of that key.
+        let state = unsafe { GetAsyncKeyState(key.into()) };
+        pressed |= key != VK_Q && state != 0;
+    }
+    pressed
 }
 
 fn is_down(key: VIRTUAL_KEY) -> bool {

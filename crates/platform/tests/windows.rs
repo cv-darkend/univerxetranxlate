@@ -7,6 +7,7 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,7 +17,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use univerxetranxlate_platform::{
-    HotkeyError, HotkeyRegistration, PhysicalPoint, PhysicalRect, Platform, SelectionError, native,
+    CopyTextError, HotkeyError, HotkeyRegistration, PhysicalPoint, PhysicalRect, Platform,
+    SelectionError, native,
 };
 use windows_sys::Win32::Foundation::{GetLastError, HWND, RECT};
 use windows_sys::Win32::System::DataExchange::{
@@ -30,7 +32,7 @@ use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    SendInput, SetFocus, VIRTUAL_KEY, VK_C, VK_LCONTROL, VK_LSHIFT, VK_Q,
+    SendInput, SetFocus, VIRTUAL_KEY, VK_C, VK_F, VK_LCONTROL, VK_LSHIFT, VK_Q,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowRect,
@@ -477,8 +479,85 @@ fn a_copy_that_the_user_makes_afterwards_is_kept() {
     assert_clipboard_has(&text(SELECTED));
 }
 
-/// This executable again, as another program that copies [`NEW`] when told.
+#[test]
+fn a_copy_that_the_user_makes_with_an_instant_press_is_kept() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, true);
+    assert_eq!(platform().selected_text(), Ok(Some(SELECTED.to_owned())));
+    thread::sleep(Duration::from_millis(300));
+    press(&[
+        (VK_LCONTROL, true),
+        (VK_C, true),
+        (VK_C, false),
+        (VK_LCONTROL, false),
+    ]);
+    thread::sleep(Duration::from_millis(500));
+    assert_clipboard_has(&text(SELECTED));
+}
+
+#[test]
+fn keys_pressed_before_the_capture_do_not_end_its_guard() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, true);
+    // Neither changes the selection.
+    drop(Held::new(&[VK_LCONTROL, VK_F]));
+    COPY_DELAY.store(900, Ordering::SeqCst);
+    assert_eq!(platform().selected_text(), Ok(None));
+    thread::sleep(Duration::from_millis(1_000));
+    assert_clipboard_has(&text(OLD));
+}
+
+#[test]
+fn a_text_that_this_program_copies_stays_even_if_it_is_the_selection() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, true);
+    assert_eq!(platform().selected_text(), Ok(Some(SELECTED.to_owned())));
+    assert_eq!(platform().copy_text(SELECTED), Ok(()));
+    assert_clipboard_has(&text(SELECTED));
+    thread::sleep(Duration::from_millis(300));
+    assert_clipboard_has(&text(SELECTED));
+}
+
+#[test]
+fn a_text_copied_during_a_capture_waits_for_it_and_stays() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, false);
+    let start = Instant::now();
+    let capture = thread::spawn(|| platform().selected_text());
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(platform().copy_text(NEW), Ok(()));
+    assert!(start.elapsed() >= Duration::from_millis(600));
+    assert_eq!(capture.join().unwrap(), Ok(None));
+    thread::sleep(Duration::from_millis(300));
+    assert_clipboard_has(&text(NEW));
+}
+
+#[test]
+fn a_text_for_a_locked_clipboard_waits_a_moment_or_fails() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let lock = Clipboard::open(null_mut());
+    let copy = thread::spawn(|| platform().copy_text(NEW));
+    assert_eq!(copy.join().unwrap(), Err(CopyTextError::ClipboardBusy));
+    drop(lock);
+    assert_clipboard_has(&text(OLD));
+
+    let lock = Clipboard::open(null_mut());
+    let copy = thread::spawn(|| platform().copy_text(NEW));
+    thread::sleep(Duration::from_millis(150));
+    drop(lock);
+    assert_eq!(copy.join().unwrap(), Ok(()));
+    assert_clipboard_has(&text(NEW));
+}
+
+/// This executable again, as another process that copies [`NEW`] when told.
 struct OtherProgram {
+    /// The copy of the executable that makes it another program.
+    file: Option<PathBuf>,
     process: Child,
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
@@ -486,13 +565,28 @@ struct OtherProgram {
 
 impl OtherProgram {
     fn start() -> Self {
-        let mut process = Command::new(std::env::current_exe().unwrap())
+        let name = format!("univerxetranxlate-test-{}.exe", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        std::fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
+        let mut other = Self::run(&file);
+        other.file = Some(file);
+        other
+    }
+
+    /// Another process of the program that has the text field.
+    fn same_program() -> Self {
+        Self::run(&std::env::current_exe().unwrap())
+    }
+
+    fn run(file: &Path) -> Self {
+        let mut process = Command::new(file)
             .args(["--exact", "other_program", "--ignored", "--nocapture"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut other = Self {
+            file: None,
             input: process.stdin.take(),
             output: BufReader::new(process.stdout.take().unwrap()),
             process,
@@ -520,6 +614,9 @@ impl Drop for OtherProgram {
         // The end of its input ends it.
         drop(self.input.take());
         let _ = self.process.wait();
+        if let Some(file) = &self.file {
+            let _ = std::fs::remove_file(file);
+        }
     }
 }
 
@@ -570,6 +667,19 @@ fn text_that_another_program_copies_meanwhile_is_neither_the_selection_nor_lost(
     assert_clipboard_has(&text(NEW));
     thread::sleep(Duration::from_millis(300));
     assert_clipboard_has(&text(NEW));
+}
+
+#[test]
+fn a_copy_by_another_process_of_the_same_program_is_the_selection() {
+    let _desktop = desktop();
+    set_clipboard(&text(OLD));
+    let _field = TextField::new(SELECTED, false);
+    let mut other = OtherProgram::same_program();
+    let capture = thread::spawn(|| platform().selected_text());
+    thread::sleep(Duration::from_millis(300));
+    other.copy();
+    assert_eq!(capture.join().unwrap(), Ok(Some(NEW.to_owned())));
+    assert_clipboard_has(&text(OLD));
 }
 
 #[test]

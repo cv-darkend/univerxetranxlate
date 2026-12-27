@@ -3,6 +3,7 @@
 
 mod desktop;
 mod hotkey;
+mod process;
 mod selection;
 
 use windows_sys::Win32::Foundation::GetLastError;
