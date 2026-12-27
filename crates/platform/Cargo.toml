@@ -8,9 +8,10 @@ repository.workspace = true
 publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101.0", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",

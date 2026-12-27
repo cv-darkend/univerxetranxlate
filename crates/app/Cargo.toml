@@ -12,3 +12,12 @@ univerxetranxlate-core.workspace = true
 univerxetranxlate-platform.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+async-channel.workspace = true
+raw-window-handle.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

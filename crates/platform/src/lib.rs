@@ -50,6 +50,9 @@ pub trait SelectionSource: Send + Sync {
     /// and the time other programs keep the clipboard locked. Never call it on the UI thread.
     /// Simultaneous calls run one after the other.
     ///
+    /// If the focus is on the console of this program, the Ctrl+C reaches the program itself. The
+    /// first Ctrl+C within two seconds is therefore ignored; any other one still ends the program.
+    ///
     /// The previous text always comes back, or the call fails with
     /// [`SelectionError::ClipboardNotRestored`]. So do images, copied files, HTML, RTF and the
     /// private formats of other applications. These do not:
@@ -74,6 +77,12 @@ pub trait Desktop: Send + Sync {
     /// of the window answers; on that thread, call it when no state that the procedure needs is
     /// borrowed.
     fn set_window_rect(&self, window: isize, rect: PhysicalRect) -> Result<PhysicalRect, OsError>;
+
+    /// Shows a hidden window above all the others and gives it the focus, without moving it.
+    ///
+    /// The result tells whether it got the focus, which Windows can deny while the user works in
+    /// another application. `window` and the thread follow the rules of [`Desktop::set_window_rect`].
+    fn show_in_front(&self, window: isize) -> Result<bool, OsError>;
 }
 
 /// A point in physical pixels.
@@ -231,6 +240,17 @@ pub fn native() -> Result<Arc<dyn Platform>, UnsupportedPlatform> {
     return Ok(Arc::new(windows::Windows));
     #[cfg(not(windows))]
     unreachable!("only Windows is supported")
+}
+
+/// Shows an error in a window of its own and waits until the user closes it.
+///
+/// It needs nothing but the system, so it also works when the user interface cannot start. On
+/// systems without an integration it does nothing.
+pub fn show_error(title: &str, message: &str) {
+    #[cfg(windows)]
+    windows::show_error(title, message);
+    #[cfg(not(windows))]
+    let _ = (title, message);
 }
 
 /// Checks that this system can run the hotkey and read the selected text.

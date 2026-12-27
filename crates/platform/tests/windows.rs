@@ -6,6 +6,9 @@
 #![cfg(windows)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+use std::io::Write;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,7 +18,10 @@ use std::time::{Duration, Instant};
 use univerxetranxlate_platform::{
     HotkeyError, HotkeyRegistration, PhysicalPoint, PhysicalRect, Platform, SelectionError, native,
 };
-use windows_sys::Win32::Foundation::{GetLastError, HWND, RECT};
+use windows_sys::Win32::Foundation::{FALSE, GetLastError, HWND, RECT, STATUS_CONTROL_C_EXIT};
+use windows_sys::Win32::System::Console::{
+    CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -24,14 +30,15 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     SendInput, SetFocus, VIRTUAL_KEY, VK_LCONTROL, VK_LSHIFT, VK_Q,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowRect,
-    GetWindowTextW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW, SendMessageW, SetCursorPos,
-    SetForegroundWindow, TranslateMessage, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetWindowTextW, HWND_MESSAGE, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, SendMessageW,
+    SetCursorPos, SetForegroundWindow, TranslateMessage, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::w;
 
@@ -570,4 +577,88 @@ fn a_window_gets_exactly_the_rectangle_asked_for() {
         gone.unwrap_err().to_string(),
         "SetWindowPos failed with system error 1400"
     );
+}
+
+#[test]
+fn a_hidden_window_is_shown_in_its_place_and_takes_the_focus() {
+    let _desktop = desktop();
+    let field = TextField::new(SELECTED, false);
+    // SAFETY: the class exists in every process, and the other pointers may be null.
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_POPUP,
+            40,
+            50,
+            300,
+            120,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    assert!(!window.is_null());
+    // SAFETY: these only look at windows.
+    unsafe {
+        assert_eq!(IsWindowVisible(window), 0);
+        assert_eq!(GetForegroundWindow(), field.window as HWND);
+    }
+    assert_eq!(platform().show_in_front(window as isize), Ok(true));
+    let mut rect = RECT::default();
+    // SAFETY: as above, and the rectangle is a local.
+    unsafe {
+        assert_ne!(IsWindowVisible(window), 0);
+        assert_eq!(GetForegroundWindow(), window);
+        assert_ne!(GetWindowRect(window, &mut rect), 0);
+        DestroyWindow(window);
+    }
+    assert_eq!(
+        (rect.left, rect.top, rect.right, rect.bottom),
+        (40, 50, 340, 170)
+    );
+    assert!(platform().show_in_front(window as isize).is_err());
+}
+
+/// The Ctrl+C of a console reaches every program on it, so this runs in a process with a console
+/// of its own.
+#[test]
+fn the_ctrl_c_of_a_capture_does_not_end_the_program_but_the_next_one_does() {
+    let _desktop = desktop();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "program_on_its_own_console"])
+        .arg("--nocapture")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    let steps = String::from_utf8_lossy(&output.stdout);
+    assert!(steps.contains("captured"), "{output:?}");
+    assert!(steps.contains("survived the capture"), "{output:?}");
+    assert!(!steps.contains("survived the user"), "{output:?}");
+    assert_eq!(output.status.code(), Some(STATUS_CONTROL_C_EXIT));
+}
+
+#[test]
+#[ignore = "the test above runs it as another process"]
+fn program_on_its_own_console() {
+    let step = |step: &str| {
+        println!("{step}");
+        std::io::stdout().flush().unwrap();
+    };
+    let ctrl_c = || {
+        // SAFETY: both take plain values; group 0 is every process on this console.
+        unsafe { assert_ne!(GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0), 0) };
+        thread::sleep(Duration::from_millis(500));
+    };
+    // SAFETY: without a function it only undoes an inherited "ignore Ctrl+C".
+    unsafe { SetConsoleCtrlHandler(None, FALSE) };
+    let _field = TextField::new(SELECTED, true);
+    assert_eq!(platform().selected_text(), Ok(Some(SELECTED.to_owned())));
+    step("captured");
+    ctrl_c();
+    step("survived the capture");
+    ctrl_c();
+    step("survived the user");
 }

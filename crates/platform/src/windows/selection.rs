@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 use windows_sys::w;
 
-use super::{Windows, last_error};
+use super::{Windows, console, last_error};
 use crate::capture::{CaptureSystem, Fault, capture};
 use crate::{OsError, SelectionError, SelectionSource};
 
@@ -108,6 +108,7 @@ impl CaptureSystem for Session {
     }
 
     fn send_copy(&mut self) -> Result<(), OsError> {
+        console::expect_own_copy()?;
         let sent = send(&[
             key_event(VK_LCONTROL, 0),
             key_event(VK_C, 0),

@@ -18,6 +18,9 @@ gpui = "=0.3.0"
 # "wayland" only affects Linux; without it the demo window there is invisible. "x11" would add
 # a system library (libxkbcommon-x11) just for a system that is not supported yet.
 gpui_platform = { version = "=0.3.0", features = ["wayland"] }
+async-channel = "2.5.0"
+raw-window-handle = "0.6.2"
+windows-sys = "0.101.0"
 
 [profile.release]
 strip = true
