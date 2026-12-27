@@ -61,14 +61,16 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
 
-      # The runner's home directory is kept out of the panic messages.
+      # The runner's home directory is kept out of the panic messages of the Rust code. C code, such
+      # as that of aws-lc-sys, can keep it.
       - name: Build the release binary
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--remap-path-prefix=$HOME=~"
           cargo build --release --locked -p univerxetranxlate
 
-      # The README names these libraries and this glibc version: change both together. The program
-      # also loads Wayland and Vulkan or EGL while it runs, and those are not in this list.
+      # Of these, the README names only libxkbcommon and the glibc version: change them there too.
+      # The other libraries are expected on every system. The program also loads Wayland and Vulkan
+      # or EGL while it runs, and those are not in this list.
       - name: Check what the binary needs
         env:
           LIBRARIES: ld-linux-x86-64.so.2 libc.so.6 libgcc_s.so.1 libm.so.6 libxkbcommon.so.0
@@ -170,7 +172,8 @@ jobs:
 
       # GPUI finds fxc.exe through the Windows SDK's registry entry, so PATH does not matter.
       # The C runtime is linked in because a clean Windows has no vcruntime140.dll, and the
-      # runner's home directory is kept out of the panic messages.
+      # runner's home directory is kept out of the panic messages of the Rust code. The C code of
+      # aws-lc-sys keeps it: it is a path that all the runners of GitHub have.
       - name: Build the release .exe
         id: build
         run: |

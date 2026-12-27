@@ -126,7 +126,44 @@ git = [{ path = "LICENSE", checksum = "f97daf1a0124413dccf399a4e6626b4b74acd0528
 license = "MIT"
 files = [{ path = "Cargo.toml", checksum = "f4776c7f5fdbe36fdd9b0db98c3d0f996966fbf88fa07b01847e17751840ba05", start = "authors = [", end = "gitlab.redox-os.org/redox-os/seahash\"" }]
 
-# The program contains code made from Wayland protocol files, which have their own notices.
+# The program contains code made from Wayland protocol files, which have their own notices. These
+# are the files whose interfaces our code, GPUI or ashpd use. The names of the interfaces are in the
+# binary, so `strings` on it shows whether another file has to be here.
+[wayland-client.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE.txt", checksum = "1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161" },
+    { path = "wayland.xml", license = "MIT", checksum = "aa5aa00d700554c2e4da34474dbc90659ef014c2997453fc82d930fa96d67528", start = "<protocol name=", end = "</copyright>" },
+]
+
+[wayland-protocols]
+accepted = ["HPND-sell-variant"]
+
+[wayland-protocols.clarify]
+license = "MIT AND HPND-sell-variant"
+files = [
+    { path = "LICENSE.txt", license = "MIT", checksum = "1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161" },
+    { path = "protocols/COPYING", license = "MIT", checksum = "f1a2b233e8a9a71c40f4aa885be08a0842ac85bb8588703c1dd7e6e6502e3124" },
+    { path = "protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml", license = "MIT", checksum = "af1f224474cdff24f91d1c2118b43506152f8e8d53dfb18ed7f620600afe170d", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/stable/tablet/tablet-v2.xml", license = "MIT", checksum = "d920e5eb14bdfbd1c17319402d8f3efac7f8e011de8a2c3a99105eb072c3f76b", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/stable/viewporter/viewporter.xml", license = "MIT", checksum = "9123c7bebaa097e2eee49c6aa07071b178e9cf3027bf92110e1fb3677b433b42", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/stable/xdg-shell/xdg-shell.xml", license = "MIT", checksum = "4260ba993985f3d6be74b07f713151becdce62adb6ac2abc4db738a2eb30c4bd", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/staging/cursor-shape/cursor-shape-v1.xml", license = "MIT", checksum = "ef455273d16e0d7f0a859dbed7a2362e3f54f8fcf26b8c47b038b83587f3e2ba", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/staging/ext-background-effect/ext-background-effect-v1.xml", license = "MIT", checksum = "2c60549fe203e26bd46d77f2d18254305b35c82fb44171c7c758c4d62361cff6", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/staging/ext-data-control/ext-data-control-v1.xml", license = "HPND-sell-variant", checksum = "153dadb87d2bebe815612f69ca9b0ced75639cb79aedc8207631e6ea27518ab0", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/staging/fractional-scale/fractional-scale-v1.xml", license = "MIT", checksum = "e972b078d5eb62cc5545b48e23fe0d6abb9472a06b346ef6ea9db2a39cec8d42", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/staging/single-pixel-buffer/single-pixel-buffer-v1.xml", license = "MIT", checksum = "5514f2562e14c103b8d8b8f959565798f10ca3e2253d0e1bc99784a3cf10df6d", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/staging/xdg-activation/xdg-activation-v1.xml", license = "MIT", checksum = "ad3f178b443116e1f1b0a7852f30e0525815c9215b137568c0801ff1ae4a308c", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/staging/xdg-dialog/xdg-dialog-v1.xml", license = "MIT", checksum = "220248ed9b0f6ad49cd77da250b691da7448f760e85f3b7a489ebd6734296fb3", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/staging/xdg-system-bell/xdg-system-bell-v1.xml", license = "MIT", checksum = "44c5f41abc1f4b9745d878c7fc03a06e575ee799d7b9b60f688e89a0a7dbc50d", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/unstable/pointer-gestures/pointer-gestures-unstable-v1.xml", license = "HPND-sell-variant", checksum = "82955cc3c91a007ec7f5cfba6384a92b142baf0bd4087cf7accdd4533372e44c", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/unstable/primary-selection/primary-selection-unstable-v1.xml", license = "MIT", checksum = "28377f09185f7b48d26b1fa9e7363353508464ec9c110b548c67ca0b9e28075e", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/unstable/text-input/text-input-unstable-v3.xml", license = "HPND-sell-variant", checksum = "89056685f98a7b0f8b27b689b626a0c176dd78799558d461621f9d61301e6655", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml", license = "MIT", checksum = "cd188088181f7d597788e808435c8940b05bf8ac2fb4882d86d89c0fcf38fa4b", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/unstable/xdg-foreign/xdg-foreign-unstable-v1.xml", license = "MIT", checksum = "826244fbfdb7ad0479025191821d35f38f25aa9f000dac5e2d8104b604d95207", start = "<protocol name=", end = "</copyright>" },
+    { path = "protocols/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml", license = "MIT", checksum = "5aebdda9136df8f753cd853c10f0a80c19582e8d7970054917c29cb4a7dbb376", start = "<protocol name=", end = "</copyright>" },
+]
+
 [wayland-protocols-wlr]
 accepted = ["HPND-sell-variant"]
 
