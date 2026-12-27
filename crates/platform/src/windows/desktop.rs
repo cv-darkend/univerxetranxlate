@@ -10,8 +10,10 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
     MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
+    GetCursorPos, GetForegroundWindow, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
     USER_DEFAULT_SCREEN_DPI,
 };
 
@@ -63,6 +65,40 @@ impl Desktop for Windows {
             actual = move_window(window, rect)?;
         }
         Ok(actual)
+    }
+
+    fn show_in_front(&self, window: isize) -> Result<bool, OsError> {
+        let window = window as HWND;
+        // SAFETY: Windows checks the handle and fails if it is not a window.
+        let shown = unsafe {
+            SetWindowPos(
+                window,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            )
+        };
+        if shown == 0 {
+            return Err(last_error("SetWindowPos"));
+        }
+        if take_focus(window) {
+            return Ok(true);
+        }
+        // Windows lets a process take the foreground once it has sent the last input.
+        // SAFETY: a zeroed input is a mouse event without movement, and the size describes it.
+        unsafe { SendInput(1, &INPUT::default(), size_of::<INPUT>() as i32) };
+        Ok(take_focus(window))
+    }
+}
+
+fn take_focus(window: HWND) -> bool {
+    // SAFETY: Windows checks the handle; the second call takes nothing.
+    unsafe {
+        SetForegroundWindow(window);
+        GetForegroundWindow() == window
     }
 }
 

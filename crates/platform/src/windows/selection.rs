@@ -18,8 +18,9 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::System::Ole::{
-    CF_BITMAP, CF_DSPBITMAP, CF_DSPENHMETAFILE, CF_DSPMETAFILEPICT, CF_ENHMETAFILE, CF_GDIOBJLAST,
-    CF_METAFILEPICT, CF_OWNERDISPLAY, CF_PALETTE, CF_PRIVATEFIRST, CF_UNICODETEXT,
+    CF_BITMAP, CF_DIB, CF_DIBV5, CF_DSPBITMAP, CF_DSPENHMETAFILE, CF_DSPMETAFILEPICT,
+    CF_ENHMETAFILE, CF_GDIOBJLAST, CF_HDROP, CF_METAFILEPICT, CF_OWNERDISPLAY, CF_PALETTE,
+    CF_PRIVATEFIRST, CF_UNICODETEXT,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -35,11 +36,16 @@ use windows_sys::core::{BOOL, PCWSTR};
 use windows_sys::w;
 
 use super::process::{gets_our_keys, program_of};
-use super::{Windows, last_error};
-use crate::capture::{self, CaptureSystem, Fault, Guard, POLL, capture, copy, tend, wait_for_keys};
+use super::{Windows, console, last_error};
+use crate::capture::{
+    self, CaptureSystem, Fault, Guard, POLL, Target, capture, copy, tend, wait_for_keys,
+};
 use crate::{CopyTextError, OsError, SelectionError, SelectionSource, TextClipboard};
 
 const TEXT: u32 = CF_UNICODETEXT as u32;
+const FILES: u32 = CF_HDROP as u32;
+/// The formats that hold what the user sees as the content. The others are variants or extras.
+const MAIN: [u32; 4] = [TEXT, FILES, CF_DIB as u32, CF_DIBV5 as u32];
 
 /// How long the program that copied last may take to answer, in milliseconds.
 const OWNER_TIMEOUT: u32 = 250;
@@ -138,8 +144,10 @@ impl CaptureSystem for Session {
     }
 
     fn user_input(&mut self) -> Vec<String> {
-        if keys_pressed() {
-            self.target().unwrap_or_default()
+        if keys_pressed()
+            && let Target::Programs(programs) = self.target()
+        {
+            programs
         } else {
             Vec::new()
         }
@@ -148,7 +156,7 @@ impl CaptureSystem for Session {
     /// The program of the focused window and those of the windows inside it. A packaged application
     /// has its window inside one of ApplicationFrameHost.exe, and an embedded browser has its own
     /// process.
-    fn target(&mut self) -> Option<Vec<String>> {
+    fn target(&mut self) -> Target {
         unsafe extern "system" fn add(window: HWND, processes: LPARAM) -> BOOL {
             // SAFETY: it is the vector below, which nobody else uses during the enumeration.
             let processes = unsafe { &mut *(processes as *mut Vec<u32>) };
@@ -159,15 +167,21 @@ impl CaptureSystem for Session {
         // SAFETY: it takes nothing. The window is null while the focus changes.
         let window = unsafe { GetForegroundWindow() };
         if window.is_null() {
-            return None;
+            return Target::Nobody;
         }
-        let process = process_of(window).filter(|process| gets_our_keys(*process))?;
+        // Without a process the window has just closed.
+        let Some(process) = process_of(window) else {
+            return Target::Nobody;
+        };
+        if !gets_our_keys(process) {
+            return Target::Refuses;
+        }
         let mut processes = vec![process];
         // SAFETY: `add` only runs during this call, while the vector is alive.
         unsafe { EnumChildWindows(window, Some(add), &raw mut processes as LPARAM) };
         processes.sort_unstable();
         processes.dedup();
-        Some(processes.into_iter().map(program_of).collect())
+        Target::Programs(processes.into_iter().map(program_of).collect())
     }
 
     /// The user holds none, or [`wait_for_keys`] would not have ended. This is for one pressed in
@@ -182,6 +196,7 @@ impl CaptureSystem for Session {
     }
 
     fn send_copy(&mut self) -> Result<(), OsError> {
+        console::expect_own_copy()?;
         let sent = send(&[
             key_event(VK_LCONTROL, 0),
             key_event(VK_C, 0),
@@ -398,19 +413,24 @@ impl capture::OpenClipboard for Clipboard {
 
     fn snapshot(&self) -> Result<Snapshot, OsError> {
         let mut contents = Vec::new();
+        let mut failure = None;
         for format in self.formats()? {
             if !is_memory(format) {
                 continue;
             }
             match self.bytes(format) {
                 Ok(bytes) => contents.push((format, bytes)),
-                // Better no translation than losing the text that the user had copied.
-                Err(error) if format == TEXT => return Err(error),
-                // Some applications announce formats that they then do not deliver.
-                Err(_) => {}
+                // Better no translation than losing the text or the files that the user had copied.
+                Err(error) if [TEXT, FILES].contains(&format) => return Err(error),
+                Err(error) => failure = Some(error),
             }
         }
-        Ok(Snapshot(contents))
+        // Some applications announce formats that they then do not deliver. That is no loss next to
+        // the text, the files or the image itself.
+        match failure {
+            Some(error) if !contents.iter().any(|(format, _)| MAIN.contains(format)) => Err(error),
+            _ => Ok(Snapshot(contents)),
+        }
     }
 
     fn replace(self, snapshot: &Snapshot) -> Result<u32, OsError> {
@@ -600,9 +620,7 @@ fn send(events: &[INPUT]) -> Result<(), OsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Ole::{
-        CF_DIB, CF_DIBV5, CF_GDIOBJFIRST, CF_HDROP, CF_LOCALE, CF_PRIVATELAST, CF_TEXT,
-    };
+    use windows_sys::Win32::System::Ole::{CF_GDIOBJFIRST, CF_LOCALE, CF_PRIVATELAST, CF_TEXT};
 
     #[test]
     fn only_formats_that_are_memory_are_kept() {

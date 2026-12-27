@@ -43,21 +43,25 @@ pub trait SelectionSource: Send + Sync {
     ///
     /// `Ok(None)` means that no text was selected. It is also the result when the application does
     /// not react to Ctrl+C or lets an unrelated program copy for it, whose copy then stays on the
-    /// clipboard, and when nothing is sent because the application runs with more rights than this
+    /// clipboard; when the copy carries the mark that password managers use; and when nothing is
+    /// sent, because the focus moves meanwhile or the application runs with more rights than this
     /// process, as administrator for example. The text is returned as it was copied, surrounding
     /// whitespace included.
     ///
     /// Call it before showing any window, because the focused application gets the Ctrl+C. Never
     /// call it on the UI thread, because it blocks: up to 2 s until the user has released every
-    /// key, 600 ms for the application to copy, about 0.8 s for each of the two times it reads the
-    /// clipboard and 3.3 s to restore it, if other programs keep it locked. There is one exception
-    /// to these limits: a program that answers but takes long to deliver what it had copied.
-    /// Simultaneous calls run one after the other.
+    /// key, 0.3 s for a window to get the focus, 600 ms for the application to copy, about 0.8 s
+    /// for each of the two times it reads the clipboard and 3.3 s to restore it, if other programs
+    /// keep it locked. There is one exception to these limits: a program that answers but takes
+    /// long to deliver what it had copied. Simultaneous calls run one after the other.
     ///
     /// For 5 s after the answer, a thread of this crate undoes copies that the application makes
     /// late. It stops when the user works in that application, because the next copy may be theirs.
     /// What other programs copy meanwhile stays; this program copies with
     /// [`TextClipboard::copy_text`]. The thread ends with the process.
+    ///
+    /// If the focus is on the console of this program, the Ctrl+C reaches the program itself. The
+    /// first Ctrl+C within two seconds is therefore ignored; any other one still ends the program.
     ///
     /// The previous text comes back, or the call fails with
     /// [`SelectionError::ClipboardNotRestored`]. So do images, copied files, HTML, RTF and the
@@ -65,6 +69,10 @@ pub trait SelectionSource: Send + Sync {
     /// - metafiles, palettes, and formats that only their owner can draw or free;
     /// - the link to the application that copied, so pasting a live OLE object pastes its content;
     /// - content that is not a block of memory, such as files inside an archive or a remote session.
+    ///
+    /// Nothing is sent, and the call fails with [`SelectionError::ClipboardUnreadable`], if the text
+    /// or the files that are there cannot be read, or if something else cannot and there is no
+    /// text, file list or image that can.
     fn selected_text(&self) -> Result<Option<String>, SelectionError>;
 }
 
@@ -99,6 +107,12 @@ pub trait Desktop: Send + Sync {
     /// of the window answers; on that thread, call it when no state that the procedure needs is
     /// borrowed.
     fn set_window_rect(&self, window: isize, rect: PhysicalRect) -> Result<PhysicalRect, OsError>;
+
+    /// Shows a hidden window above all the others and gives it the focus, without moving it.
+    ///
+    /// The result tells whether it got the focus, which Windows can deny while the user works in
+    /// another application. `window` and the thread follow the rules of [`Desktop::set_window_rect`].
+    fn show_in_front(&self, window: isize) -> Result<bool, OsError>;
 }
 
 /// A point in physical pixels.
@@ -279,6 +293,17 @@ pub fn native() -> Result<Arc<dyn Platform>, UnsupportedPlatform> {
     return Ok(Arc::new(windows::Windows));
     #[cfg(not(windows))]
     unreachable!("only Windows is supported")
+}
+
+/// Shows an error in a window of its own and waits until the user closes it.
+///
+/// It needs nothing but the system, so it also works when the user interface cannot start. On
+/// systems without an integration it does nothing.
+pub fn show_error(title: &str, message: &str) {
+    #[cfg(windows)]
+    windows::show_error(title, message);
+    #[cfg(not(windows))]
+    let _ = (title, message);
 }
 
 /// Checks that this system can run the hotkey and read the selected text.

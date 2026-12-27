@@ -3,8 +3,9 @@
 // Each test file compiles its own copy and uses a part of it.
 #![allow(dead_code)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -61,6 +62,63 @@ impl Server {
     pub fn received(&self) -> Vec<Received> {
         self.received.lock().unwrap().clone()
     }
+}
+
+/// A server that answers the start of each TLS connection with these raw bytes. Returns its
+/// `https` address and the number of connections so far.
+pub fn start_tls(answer: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}/get", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&connections);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            // One record: its type, its version, the length of the rest and the rest.
+            let mut header = [0; 5];
+            stream.read_exact(&mut header).unwrap();
+            let mut hello = vec![0; u16::from_be_bytes([header[3], header[4]]).into()];
+            stream.read_exact(&mut hello).unwrap();
+            stream.write_all(&answer).unwrap();
+            // Closing first could reset the connection before the client reads the answer.
+            let _ = stream.read_to_end(&mut Vec::new());
+        }
+    });
+    (url, connections)
+}
+
+/// A server's side of a TLS 1.2 handshake up to where the client checks the certificate, which
+/// that version sends unencrypted.
+pub fn tls_handshake_with_certificate(certificate: &[u8]) -> Vec<u8> {
+    let with_length = |bytes: &[u8]| {
+        let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+        [&length[1..], bytes].concat()
+    };
+    let hello = [
+        &[3, 3][..],      // TLS 1.2
+        &[7; 32],         // Random
+        &[0],             // No session
+        &[0xc0, 0x2b, 0], // ECDHE-ECDSA with AES-128-GCM, no compression
+    ]
+    .concat();
+    let key_exchange = [
+        &[3, 0, 0x1d, 32][..], // X25519
+        &[9; 32],              // Key
+        &[4, 3, 0, 8],         // ECDSA with SHA-256
+        &[1; 8],               // Signature
+    ]
+    .concat();
+    let messages = [
+        (2, hello),
+        (11, with_length(&with_length(certificate))),
+        (12, key_exchange),
+        (14, Vec::new()),
+    ]
+    .map(|(kind, body)| [&[kind][..], &with_length(&body)].concat())
+    .concat();
+    let length = u16::try_from(messages.len()).unwrap().to_be_bytes();
+    [&[22, 3, 3][..], &length, &messages].concat()
 }
 
 fn parse(request_line: &str) -> Received {

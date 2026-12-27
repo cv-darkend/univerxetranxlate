@@ -1,6 +1,7 @@
 //! The MyMemory provider: <https://mymemory.translated.net/doc/spec.php>.
 
-use std::time::Duration;
+use std::io::ErrorKind;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use ureq::Agent;
@@ -14,25 +15,37 @@ const MAX_TEXT_BYTES: usize = 500;
 /// Far above a real answer, which repeats 500 bytes of text a few times.
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// Enough for one piece to time out twice.
+const DEADLINE: Duration = Duration::from_secs(30);
+/// The longest text to translate, in Unicode characters (`char`), without the whitespace around
+/// it, which is never sent. The documentation gives 5000 characters a day for anonymous use but
+/// not how it counts them. With this limit one text cannot use them all, even if every piece is
+/// sent twice.
+const MAX_TEXT_CHARS: usize = 2000;
 
 /// Translates with MyMemory's free service: anonymous, limited to 5000 characters a day.
 ///
-/// Long text needs several requests, sent one after another.
+/// Text over 2000 characters is refused without a request. Long text needs several requests, sent
+/// one after another. A request that times out, cannot reach the service or gets a 5xx status is
+/// sent once more.
 pub struct MyMemory {
     agent: Agent,
     endpoint: String,
+    timeout: Duration,
+    deadline: Duration,
 }
 
 impl MyMemory {
     pub const ENDPOINT: &str = "https://api.mymemory.translated.net/get";
 
-    /// Uses the real service, with 15 seconds for each request.
+    /// Uses the real service, with 15 seconds for each request and 30 for a whole translation.
     pub fn new() -> Self {
         Self::with_endpoint(Self::ENDPOINT, TIMEOUT)
     }
 
     /// Uses another server that speaks the same protocol, such as a test server. `timeout` covers
-    /// one whole request, from the name lookup to the last byte.
+    /// one whole request, from the name lookup to the last byte. A whole translation has 30
+    /// seconds; [`with_deadline`](Self::with_deadline) changes that.
     pub fn with_endpoint(endpoint: &str, timeout: Duration) -> Self {
         let tls = TlsConfig::builder()
             .root_certs(RootCerts::PlatformVerifier)
@@ -51,14 +64,57 @@ impl MyMemory {
         Self {
             agent,
             endpoint: endpoint.to_owned(),
+            timeout,
+            deadline: DEADLINE,
         }
     }
 
-    /// Translates one text within the size limit.
-    fn request(&self, text: &str, target: &Language) -> Result<String, TranslateError> {
-        let mut response = self
-            .agent
-            .get(&self.endpoint)
+    /// Changes the time that one whole translation may take, with all its requests.
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    /// Translates one text within the size limit, for a translation that began at `start`. Tries
+    /// once more if the failure can be a passing one.
+    fn request(
+        &self,
+        text: &str,
+        target: &Language,
+        start: Instant,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<String, TranslateError> {
+        match self.request_once(text, target, start, is_wanted) {
+            Err(
+                TranslateError::Timeout
+                | TranslateError::Network
+                | TranslateError::Status(500..=599),
+            ) => self.request_once(text, target, start, is_wanted),
+            result => result,
+        }
+    }
+
+    fn request_once(
+        &self,
+        text: &str,
+        target: &Language,
+        start: Instant,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<String, TranslateError> {
+        if !is_wanted() {
+            return Err(TranslateError::Cancelled);
+        }
+        let left = self.deadline.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(TranslateError::Timeout);
+        }
+        let mut request = self.agent.get(&self.endpoint);
+        // Only when needed: with its own settings, a request that opens a connection loads the
+        // system's certificates again.
+        if left < self.timeout {
+            request = request.config().timeout_global(Some(left)).build();
+        }
+        let mut response = request
             .query("q", text)
             // "Autodetect" is not in the documentation, but the service accepts it and reports
             // the language it found.
@@ -85,7 +141,18 @@ impl Default for MyMemory {
 impl Translator for MyMemory {
     /// Sends the text in pieces if it is over the service's limit. The whitespace around each
     /// piece is not sent: it is copied to the result, so line breaks between pieces survive.
-    fn translate(&self, text: &str, target: &Language) -> Result<String, TranslateError> {
+    fn translate_while_wanted(
+        &self,
+        text: &str,
+        target: &Language,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<String, TranslateError> {
+        if text.trim().chars().count() > MAX_TEXT_CHARS {
+            return Err(TranslateError::TooLong {
+                limit: MAX_TEXT_CHARS,
+            });
+        }
+        let start = Instant::now();
         let mut result = String::new();
         let mut previous = None;
         let mut any_translated = false;
@@ -97,7 +164,7 @@ impl Translator for MyMemory {
                 previous = None;
                 continue;
             }
-            let translated = match self.request(words, target) {
+            let translated = match self.request(words, target, start, is_wanted) {
                 Ok(translated) => {
                     any_translated = true;
                     translated
@@ -195,6 +262,9 @@ fn readable(error: ureq::Error) -> TranslateError {
         ureq::Error::Protocol(_)
         | ureq::Error::BodyExceedsLimit(_)
         | ureq::Error::LargeResponseHeader(..) => TranslateError::MalformedResponse,
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::Pem(_) => TranslateError::Tls,
+        // How rustls reports a failed handshake or a refused certificate through the socket.
+        ureq::Error::Io(error) if error.kind() == ErrorKind::InvalidData => TranslateError::Tls,
         _ => TranslateError::Network,
     }
 }

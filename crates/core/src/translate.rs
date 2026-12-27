@@ -5,12 +5,24 @@ use std::str::FromStr;
 
 /// A translation provider.
 ///
-/// `translate` blocks until the answer arrives or fails, so call it from a background thread.
+/// Both functions block until the answer arrives or fails, so call them from a background thread.
 pub trait Translator: Send + Sync {
     /// Translates `text` into `target`, detecting the source language.
     ///
     /// Text without any visible character is returned as it is, without a request.
-    fn translate(&self, text: &str, target: &Language) -> Result<String, TranslateError>;
+    fn translate(&self, text: &str, target: &Language) -> Result<String, TranslateError> {
+        self.translate_while_wanted(text, target, &|| true)
+    }
+
+    /// Like [`translate`](Self::translate), but asks `is_wanted` before each request and fails
+    /// with [`TranslateError::Cancelled`] as soon as it says no. A request that was already sent
+    /// is not interrupted.
+    fn translate_while_wanted(
+        &self,
+        text: &str,
+        target: &Language,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<String, TranslateError>;
 }
 
 /// A language code such as `es` or `zh-CN`. The default is Spanish.
@@ -74,8 +86,10 @@ impl std::error::Error for InvalidLanguage {}
 /// can repeat it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TranslateError {
-    /// The service could not be reached, or the connection broke or was not secure.
+    /// The service could not be reached, or the connection broke.
     Network,
+    /// No secure connection: the TLS handshake failed or the certificate was not accepted.
+    Tls,
     /// The service did not answer in time.
     Timeout,
     /// The service answered with this HTTP status, in the response or inside its body.
@@ -88,6 +102,10 @@ pub enum TranslateError {
     SameLanguage,
     /// The service does not know the target language.
     UnsupportedLanguage(Language),
+    /// The text has more characters than the provider sends for one translation.
+    TooLong { limit: usize },
+    /// Nobody wants the translation any more.
+    Cancelled,
 }
 
 impl fmt::Display for TranslateError {
@@ -95,6 +113,10 @@ impl fmt::Display for TranslateError {
         let message = match self {
             Self::Network => {
                 "Could not reach the translation service. Check your internet connection."
+            }
+            Self::Tls => {
+                "Could not make a secure connection to the translation service. Check this \
+                 computer's date and time, and its antivirus or proxy."
             }
             Self::Timeout => "The translation service took too long to answer. Try again.",
             Self::Status(status) => {
@@ -108,10 +130,17 @@ impl fmt::Display for TranslateError {
                 "The translation service sent an answer that could not be read."
             }
             Self::SameLanguage => "The text is already in the target language.",
+            Self::Cancelled => "The translation was cancelled.",
             Self::UnsupportedLanguage(language) => {
                 return write!(
                     f,
                     "The translation service does not support the language \"{language}\"."
+                );
+            }
+            Self::TooLong { limit } => {
+                return write!(
+                    f,
+                    "The text is too long to translate. The limit is {limit} characters."
                 );
             }
         };

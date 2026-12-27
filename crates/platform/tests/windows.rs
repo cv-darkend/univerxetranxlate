@@ -7,6 +7,7 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::ptr::{null, null_mut};
@@ -20,7 +21,10 @@ use univerxetranxlate_platform::{
     CopyTextError, HotkeyError, HotkeyRegistration, PhysicalPoint, PhysicalRect, Platform,
     SelectionError, native,
 };
-use windows_sys::Win32::Foundation::{GetLastError, HWND, RECT};
+use windows_sys::Win32::Foundation::{FALSE, GetLastError, HWND, RECT, STATUS_CONTROL_C_EXIT};
+use windows_sys::Win32::System::Console::{
+    CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -29,16 +33,16 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     SendInput, SetFocus, VIRTUAL_KEY, VK_C, VK_F, VK_LCONTROL, VK_LSHIFT, VK_Q,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowRect,
-    GetWindowTextW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW, PostThreadMessageW, SendMessageW,
-    SetCursorPos, SetForegroundWindow, TranslateMessage, WM_COPY, WM_KEYDOWN, WM_NULL,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetWindowTextW, HWND_MESSAGE, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
+    PostThreadMessageW, SendMessageW, SetCursorPos, SetForegroundWindow, TranslateMessage, WM_COPY,
+    WM_KEYDOWN, WM_NULL, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::w;
 
@@ -582,6 +586,14 @@ fn a_text_for_a_locked_clipboard_waits_a_moment_or_fails() {
     assert_clipboard_has(&text(NEW));
 }
 
+/// Ends the guard of an earlier test, which would take the copies of another process of this program
+/// for late ones: the user presses a key in the application.
+fn end_the_guard() {
+    let _field = TextField::new(SELECTED, false);
+    drop(Held::new(&[VK_LCONTROL, VK_F]));
+    thread::sleep(Duration::from_millis(100));
+}
+
 /// This executable again, as another process that copies [`NEW`] when told.
 struct OtherProgram {
     /// The copy of the executable that makes it another program.
@@ -720,6 +732,109 @@ fn text_that_another_program_copies_afterwards_is_kept() {
     other.copy();
     thread::sleep(Duration::from_millis(300));
     assert_clipboard_has(&text(NEW));
+}
+
+/// Runs a capture on another thread, and `meanwhile` a bit later on this one, whose windows answer
+/// until the end.
+fn capture_with(meanwhile: impl FnOnce()) -> Result<Option<String>, SelectionError> {
+    let capture = thread::spawn(|| platform().selected_text());
+    let start = Instant::now();
+    let mut meanwhile = Some(meanwhile);
+    while !capture.is_finished() {
+        pump();
+        if start.elapsed() >= Duration::from_millis(200)
+            && let Some(meanwhile) = meanwhile.take()
+        {
+            meanwhile();
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    capture.join().unwrap()
+}
+
+#[test]
+fn a_copy_with_a_privacy_mark_is_never_returned_and_is_undone() {
+    let _desktop = desktop();
+    let owner = ClipboardOwner::new();
+    for name in [
+        w!("ExcludeClipboardContentFromMonitorProcessing"),
+        w!("Clipboard Viewer Ignore"),
+    ] {
+        // SAFETY: the name is a constant that ends in zero.
+        let mark = unsafe { RegisterClipboardFormatW(name) };
+        // By the focused application, and without an owner.
+        for window in [owner.0, null_mut()] {
+            set_clipboard(&text(OLD));
+            let _field = TextField::new(SELECTED, false);
+            let secret = [(CF_UNICODETEXT.into(), wide("password")), (mark, vec![1])];
+            let answer = capture_with(|| copy_as(window, &secret));
+            assert_eq!(answer, Ok(None));
+            assert_clipboard_has(&text(OLD));
+            assert_eq!(clipboard_bytes(mark, 1), None);
+        }
+    }
+}
+
+/// Fills the clipboard. A format without bytes is announced and never delivered.
+fn announce(owner: &ClipboardOwner, content: &[(u32, Option<Vec<u8>>)]) {
+    let ready: Vec<_> = content
+        .iter()
+        .filter_map(|(format, bytes)| Some((*format, bytes.clone()?)))
+        .collect();
+    copy_as(owner.0, &ready);
+    let _clipboard = Clipboard::open(owner.0);
+    for (format, _) in content.iter().filter(|(_, bytes)| bytes.is_none()) {
+        // SAFETY: the clipboard is open, and this window owns its content.
+        unsafe { SetClipboardData(*format, null_mut()) };
+    }
+}
+
+#[test]
+fn nothing_is_copied_if_what_the_user_has_could_not_come_back() {
+    let _desktop = desktop();
+    end_the_guard();
+    let owner = ClipboardOwner::new();
+    // SAFETY: the name is a constant that ends in zero.
+    let private = unsafe { RegisterClipboardFormatW(w!("univerxetranxlate test format")) };
+    for content in [
+        vec![(CF_DIB.into(), None)],
+        vec![(CF_HDROP.into(), None), (private, Some(vec![1]))],
+        vec![
+            (CF_HDROP.into(), None),
+            (CF_UNICODETEXT.into(), Some(wide(OLD))),
+        ],
+        vec![(private, None)],
+    ] {
+        announce(&owner, &content);
+        let _field = TextField::new(SELECTED, true);
+        let before = sequence();
+        let answer = capture_with(|| {});
+        assert!(
+            matches!(answer, Err(SelectionError::ClipboardUnreadable(_))),
+            "{content:?}: {answer:?}"
+        );
+        assert_eq!(sequence(), before, "{content:?}");
+    }
+}
+
+#[test]
+fn formats_that_never_come_do_not_stop_a_capture_if_the_text_is_safe() {
+    let _desktop = desktop();
+    end_the_guard();
+    let owner = ClipboardOwner::new();
+    // SAFETY: the name is a constant that ends in zero.
+    let private = unsafe { RegisterClipboardFormatW(w!("univerxetranxlate test format")) };
+    announce(
+        &owner,
+        &[
+            (CF_UNICODETEXT.into(), Some(wide(OLD))),
+            (CF_DIB.into(), None),
+            (private, None),
+        ],
+    );
+    let _field = TextField::new(SELECTED, true);
+    assert_eq!(capture_with(|| {}), Ok(Some(SELECTED.to_owned())));
+    assert_clipboard_has(&text(OLD));
 }
 
 #[test]
@@ -1021,4 +1136,89 @@ fn a_window_gets_exactly_the_rectangle_asked_for() {
         gone.unwrap_err().to_string(),
         "SetWindowPos failed with system error 1400"
     );
+}
+
+#[test]
+fn a_hidden_window_is_shown_in_its_place_and_takes_the_focus() {
+    let _desktop = desktop();
+    let field = TextField::new(SELECTED, false);
+    // SAFETY: the class exists in every process, and the other pointers may be null.
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_POPUP,
+            40,
+            50,
+            300,
+            120,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    assert!(!window.is_null());
+    // SAFETY: these only look at windows.
+    unsafe {
+        assert_eq!(IsWindowVisible(window), 0);
+        assert_eq!(GetForegroundWindow(), field.window as HWND);
+    }
+    assert_eq!(platform().show_in_front(window as isize), Ok(true));
+    let mut rect = RECT::default();
+    // SAFETY: as above, and the rectangle is a local.
+    unsafe {
+        assert_ne!(IsWindowVisible(window), 0);
+        assert_eq!(GetForegroundWindow(), window);
+        assert_ne!(GetWindowRect(window, &mut rect), 0);
+        DestroyWindow(window);
+    }
+    assert_eq!(
+        (rect.left, rect.top, rect.right, rect.bottom),
+        (40, 50, 340, 170)
+    );
+    assert!(platform().show_in_front(window as isize).is_err());
+}
+
+/// The Ctrl+C of a console reaches every program on it, so this runs in a process with a console
+/// of its own.
+#[test]
+fn the_ctrl_c_of_a_capture_does_not_end_the_program_but_the_next_one_does() {
+    let _desktop = desktop();
+    end_the_guard();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "program_on_its_own_console"])
+        .arg("--nocapture")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    let steps = String::from_utf8_lossy(&output.stdout);
+    assert!(steps.contains("captured"), "{output:?}");
+    assert!(steps.contains("survived the capture"), "{output:?}");
+    assert!(!steps.contains("survived the user"), "{output:?}");
+    assert_eq!(output.status.code(), Some(STATUS_CONTROL_C_EXIT));
+}
+
+#[test]
+#[ignore = "the test above runs it as another process"]
+fn program_on_its_own_console() {
+    let step = |step: &str| {
+        println!("{step}");
+        std::io::stdout().flush().unwrap();
+    };
+    let ctrl_c = || {
+        // SAFETY: both take plain values; group 0 is every process on this console.
+        unsafe { assert_ne!(GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0), 0) };
+        thread::sleep(Duration::from_millis(500));
+    };
+    // SAFETY: without a function it only undoes an inherited "ignore Ctrl+C".
+    unsafe { SetConsoleCtrlHandler(None, FALSE) };
+    let _field = TextField::new(SELECTED, true);
+    assert_eq!(platform().selected_text(), Ok(Some(SELECTED.to_owned())));
+    step("captured");
+    ctrl_c();
+    step("survived the capture");
+    ctrl_c();
+    step("survived the user");
 }
